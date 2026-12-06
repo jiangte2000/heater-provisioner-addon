@@ -1,4 +1,4 @@
-name: "热水器出厂串码与云端网关"
+name: "二维码生成器"
 version: "1.0.1"
 slug: "heater_provisioner"
 description: "自动生成设备唯一串码(SN)、同步云端建档并动态配置MQTT云端桥接"
