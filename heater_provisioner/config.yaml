@@ -1,7 +1,7 @@
 name: "二维码生成器"
-version: "1.2.0"
+version: "1.3.0"
 slug: "heater_provisioner"
-description: "出厂唯一串码生成、MQTT云端桥接自动配置与多实体数据实时上报网关"
+description: "可视化设备串码管理、MQTT云端参数配置与多实体勾选上报网关"
 arch:
   - aarch64
   - amd64
@@ -20,10 +20,18 @@ map:
   - share:rw
   - config:rw
 options:
+  mqtt_host: "3.106.110.147:1883"
+  mqtt_user: "heater_device"
+  mqtt_pass: "Heater@2026_IoT#88"
+  cloud_register_url: "https://120426.top/api/factory/register"
   report_interval: 10
   auto_discover_heater: true
   extra_entities: []
 schema:
+  mqtt_host: str
+  mqtt_user: str
+  mqtt_pass: password
+  cloud_register_url: str
   report_interval: int(5,300)
   auto_discover_heater: bool
   extra_entities:
