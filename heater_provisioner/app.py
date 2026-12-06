@@ -340,4 +340,290 @@ HTML_PAGE = """
     @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
     .card { background: #fff; padding: 22px; border-radius: 12px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); margin-bottom: 20px; }
     .card h3 { margin: 0 0 14px 0; border-bottom: 1px solid #eee; padding-bottom: 10px; font-size: 16px; display: flex; align-items: center; justify-content: space-between; }
-    .badge { display: inline-block; background: #e6f4ea; color: #137333; padding: 3px 10px; border-radius: 20px; font-size: 12px; font-weight: 600
+    .badge { display: inline-block; background: #e6f4ea; color: #137333; padding: 3px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; }
+    .sn-display { font-size: 24px; font-weight: bold; color: #1a73e8; letter-spacing: 2px; margin: 10px 0; padding: 12px; background: #e8f0fe; border-radius: 8px; text-align: center; }
+    .qr-box { text-align: center; margin: 14px 0; }
+    .form-group { margin-bottom: 12px; }
+    .form-group label { display: block; font-size: 12px; font-weight: 600; color: #374151; margin-bottom: 4px; }
+    .form-control { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; }
+    .btn { display: inline-block; padding: 9px 14px; font-size: 13px; font-weight: 600; border: none; border-radius: 6px; cursor: pointer; text-align: center; }
+    .btn-primary { background: #1a73e8; color: #fff; width: 100%; font-size: 15px; padding: 12px; }
+    .btn-primary:hover { background: #1557b0; }
+    .btn-secondary { background: #f3f4f6; color: #374151; border: 1px solid #d1d5db; }
+    .btn-danger { background: #fee2e2; color: #b91c1c; }
+    .core-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+    @media (max-width: 650px) { .core-grid { grid-template-columns: 1fr; } }
+    .core-item { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; }
+    .core-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .core-title { font-size: 13px; font-weight: 700; color: #0f172a; }
+    .core-live { font-size: 12px; font-weight: 700; color: #059669; background: #d1fae5; padding: 2px 8px; border-radius: 4px; }
+    .entity-list { max-height: 220px; overflow-y: auto; border: 1px solid #e5e7eb; border-radius: 8px; padding: 6px; background: #fafafa; }
+    .entity-item { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-bottom: 1px solid #eee; background: #fff; margin-bottom: 4px; border-radius: 4px; }
+    .notice { background: #eff6ff; color: #1e40af; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 16px; text-align: center; max-width: 1180px; margin-left: auto; margin-right: auto; }
+  </style>
+</head>
+<body>
+  {% if msg %}
+  <div class="notice">✅ {{ msg }}</div>
+  {% endif %}
+
+  <!-- 供浏览器输入框自动补全所有可用实体ID -->
+  <datalist id="ha_entities_datalist">
+    {% for ent in all_entities %}
+    <option value="{{ ent.entity_id }}">{{ ent.friendly_name }} ({{ ent.state }} {{ ent.unit }})</option>
+    {% endfor %}
+  </datalist>
+
+  <div class="layout">
+    <!-- 左侧栏：出厂串码、二维码与基础连接配置 -->
+    <div>
+      <div class="card">
+        <h3>
+          <span>🏭 设备串码与二维码</span>
+          <span class="badge">● 自动化已接管</span>
+        </h3>
+
+        <div class="sn-display">{{ sn }}</div>
+
+        <div class="qr-box">
+          <img src="https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=https://120426.top/?sn={{ sn }}" alt="绑定二维码">
+          <p style="font-size: 12px; color: #6b7280; margin-top: 6px;">绑定链接：https://120426.top/?sn={{ sn }}</p>
+        </div>
+
+        <div style="display:flex; gap:8px; margin-bottom: 14px;">
+          <button type="button" onclick="window.print()" class="btn btn-secondary" style="flex:1;">🖨️ 打印贴纸</button>
+          <form method="post" action="regenerate" style="flex:1;" onsubmit="return confirm('确定要重新随机生成新串码吗？旧二维码贴纸将失效！');">
+            <button type="submit" class="btn btn-danger" style="width:100%;">🔄 随机换新码</button>
+          </form>
+        </div>
+
+        <form method="post" action="update_sn" style="border-top: 1px dashed #e5e7eb; padding-top: 12px;">
+          <div class="form-group" style="margin-bottom:0;">
+            <label>✏️ 手动指定/修改设备串码 (SN)</label>
+            <div style="display:flex; gap:6px;">
+              <input type="text" name="custom_sn" class="form-control" value="{{ sn }}" required>
+              <button type="submit" class="btn btn-secondary" style="white-space:nowrap;">应用</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <!-- MQTT 账号密码配置卡片 -->
+      <div class="card">
+        <h3><span>🌐 MQTT 云端网关参数</span></h3>
+        <div class="form-group">
+          <label>服务器地址 (Host:Port)</label>
+          <input type="text" form="mainConfigForm" name="mqtt_host" class="form-control" value="{{ cfg.mqtt_host }}" required>
+        </div>
+        <div class="form-group">
+          <label>MQTT 认证账号</label>
+          <input type="text" form="mainConfigForm" name="mqtt_user" class="form-control" value="{{ cfg.mqtt_user }}" required>
+        </div>
+        <div class="form-group">
+          <label>MQTT 认证密码</label>
+          <div style="display:flex; gap:6px;">
+            <input type="password" form="mainConfigForm" id="mqtt_pass" name="mqtt_pass" class="form-control" value="{{ cfg.mqtt_pass }}" required>
+            <button type="button" class="btn btn-secondary" onclick="togglePwd()">👁️</button>
+          </div>
+        </div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label>定时上报周期 (秒) + 开关变化瞬间上报</label>
+          <input type="number" form="mainConfigForm" name="report_interval" class="form-control" min="5" max="300" value="{{ cfg.report_interval }}" required>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右侧栏：热水器专属实体配置区 + 陆陆续续新增实体区 -->
+    <div>
+      <form id="mainConfigForm" method="post" action="save_config">
+        <!-- 专区 1：热水器核心 8 大实体映射区 -->
+        <div class="card">
+          <h3>
+            <span>🔥 热水器核心监控实体专区 (开关 / 电压 / 电流 / 功率 / 四维电量)</span>
+            <span style="font-size:12px; color:#059669;">实时读取中</span>
+          </h3>
+          <p style="font-size:12px; color:#6b7280; margin-top:-6px; margin-bottom:14px;">
+            已内置接管原 HA 自动化上报逻辑（定时上报 + 开关状态变化秒级触发）。点击输入框可从下拉列表选择或自定义输入任意实体 ID：
+          </p>
+
+          <div class="core-grid">
+            {% for field in core_fields %}
+            <div class="core-item">
+              <div class="core-header">
+                <span class="core-title">{{ field.title }}</span>
+                <span class="core-live">{{ field.live_val }} {{ field.unit }}</span>
+              </div>
+              <input
+                type="text"
+                name="{{ field.key }}"
+                list="ha_entities_datalist"
+                class="form-control"
+                value="{{ field.current_eid }}"
+                placeholder="输入或选择实体 ID"
+              >
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+
+        <!-- 专区 2：自定义陆续追加新实体区 -->
+        <div class="card">
+          <h3>
+            <span>➕ 自定义陆续扩展实体区 (支持手动输入或勾选)</span>
+            <span style="font-size:12px; color:#6b7280;">已选 {{ cfg.extra_entities|length }} 个额外实体</span>
+          </h3>
+
+          <div class="form-group">
+            <label>手动追加新实体 ID（多个实体请用英文逗号 <code>,</code> 隔开，例如：<code>sensor.water_temp, sensor.flow_rate</code>）</label>
+            <input
+              type="text"
+              name="manual_extra_entities"
+              list="ha_entities_datalist"
+              class="form-control"
+              placeholder="在此输入后续新增的实体 ID..."
+            >
+          </div>
+
+          <div class="form-group">
+            <label>或直接从当前主机所有实体中搜索勾选：</label>
+            <input type="text" id="entitySearch" class="form-control" style="margin-bottom:8px;" placeholder="🔍 输入名称或实体 ID 过滤..." onkeyup="filterEntities()">
+            <div class="entity-list">
+              {% for ent in all_entities %}
+              <label class="entity-item" data-search="{{ ent.friendly_name|lower }} {{ ent.entity_id|lower }}">
+                <div style="display:flex; align-items:center; gap:8px;">
+                  <input type="checkbox" name="selected_entities" value="{{ ent.entity_id }}" {% if ent.entity_id in cfg.extra_entities %}checked{% endif %}>
+                  <div>
+                    <div style="font-size:13px; font-weight:600;">{{ ent.friendly_name }}</div>
+                    <div style="font-size:11px; color:#6b7280; font-family:monospace;">{{ ent.entity_id }}</div>
+                  </div>
+                </div>
+                <span style="font-size:12px; font-weight:600; color:#059669;">{{ ent.state }} {{ ent.unit }}</span>
+              </label>
+              {% endfor %}
+            </div>
+          </div>
+
+          <button type="submit" class="btn btn-primary">💾 保存全部热水器实体与网关配置（立即生效）</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script>
+    function togglePwd() {
+      var p = document.getElementById("mqtt_pass");
+      p.type = (p.type === "password") ? "text" : "password";
+    }
+    function filterEntities() {
+      var kw = document.getElementById("entitySearch").value.toLowerCase();
+      document.querySelectorAll(".entity-item").forEach(function(item) {
+        var text = item.getAttribute("data-search");
+        item.style.display = text.indexOf(kw) > -1 ? "flex" : "none";
+      });
+    }
+  </script>
+</body>
+</html>
+"""
+
+
+@app.route("/")
+def index():
+    sn = get_or_init_sn(sync_bridge=False)
+    cfg = get_effective_settings()
+    msg = request.args.get("msg", "")
+
+    raw_states = fetch_ha_states()
+    state_lookup = {item.get("entity_id", ""): item for item in raw_states}
+
+    # 构建热水器专属 8 大核心实体卡片数据（含实时读数）
+    core_fields_view = []
+    for f in CORE_HEATER_FIELDS:
+        curr_eid = (cfg.get(f["key"]) or f["default"]).strip()
+        st_item = state_lookup.get(curr_eid)
+        live_val = st_item.get("state") if st_item else "未找到实体"
+        core_fields_view.append({
+            "key": f["key"],
+            "title": f["title"],
+            "unit": f["unit"],
+            "current_eid": curr_eid,
+            "live_val": live_val,
+        })
+
+    all_entities = []
+    for item in raw_states:
+        eid = item.get("entity_id", "")
+        if eid.split(".")[0] in ("sensor", "water_heater", "switch", "binary_sensor", "number", "select", "climate"):
+            attrs = item.get("attributes", {})
+            all_entities.append({
+                "entity_id": eid,
+                "friendly_name": attrs.get("friendly_name", eid),
+                "state": item.get("state", ""),
+                "unit": attrs.get("unit_of_measurement", ""),
+            })
+    all_entities.sort(key=lambda x: (x["entity_id"] not in cfg.get("extra_entities", []), x["entity_id"]))
+
+    return render_template_string(
+        HTML_PAGE,
+        sn=sn,
+        cfg=cfg,
+        core_fields=core_fields_view,
+        all_entities=all_entities,
+        msg=msg,
+    )
+
+
+@app.route("/regenerate", methods=["POST"])
+def regenerate():
+    new_sn = generate_new_sn()
+    apply_sn_and_bridge(new_sn, force_restart_mqtt=True)
+    return redirect("./?msg=已随机生成新串码并同步云端与MQTT桥接")
+
+
+@app.route("/update_sn", methods=["POST"])
+def update_sn():
+    custom_sn = (request.form.get("custom_sn") or "").strip().upper()
+    if custom_sn:
+        apply_sn_and_bridge(custom_sn, force_restart_mqtt=True)
+    return redirect("./?msg=设备串码已更新并同步至云端与MQTT")
+
+
+@app.route("/save_config", methods=["POST"])
+def save_config():
+    updates = {
+        "mqtt_host": (request.form.get("mqtt_host") or "3.106.110.147:1883").strip(),
+        "mqtt_user": (request.form.get("mqtt_user") or "heater_device").strip(),
+        "mqtt_pass": (request.form.get("mqtt_pass") or "Heater@2026_IoT#88").strip(),
+        "report_interval": max(5, min(300, int(request.form.get("report_interval") or 10))),
+    }
+
+    for f in CORE_HEATER_FIELDS:
+        updates[f["key"]] = (request.form.get(f["key"]) or f["default"]).strip()
+
+    # 合并复选框选中的实体 + 手动输入框新填的实体
+    selected = set(request.form.getlist("selected_entities"))
+    manual_raw = request.form.get("manual_extra_entities") or ""
+    for part in manual_raw.split(","):
+        cleaned = part.strip()
+        if cleaned:
+            selected.add(cleaned)
+
+    updates["extra_entities"] = sorted(list(selected))
+
+    save_custom_settings(updates)
+    sn = get_or_init_sn(sync_bridge=False)
+    apply_sn_and_bridge(sn, force_restart_mqtt=True)
+
+    # 保存后立即推送一次最新全量数据到云端验证
+    data = collect_heater_telemetry(sn)
+    if data:
+        publish_telemetry_now(sn, data)
+
+    return redirect("./?msg=热水器核心实体与MQTT配置已保存并立即推送了一次全量数据")
+
+
+if __name__ == "__main__":
+    get_or_init_sn(sync_bridge=True)
+    threading.Thread(target=telemetry_worker, daemon=True).start()
+    threading.Thread(target=cloud_command_listener, daemon=True).start()
+    app.run(host="0.0.0.0", port=8099)
