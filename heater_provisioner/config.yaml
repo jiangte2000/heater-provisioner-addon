@@ -1,52 +1,35 @@
 name: "二维码生成器"
-version: "1.4.1"
+description: "一键生成出厂设备串码、高清晰度绑定二维码，自动对接 Mosquitto 桥接并采集热水器全量状态（含开关、电压、电流、功率、四维电量、当前水温及自定义实体）上报 AWS 云端。"
+version: "1.5.0"
 slug: "heater_provisioner"
-description: "出厂串码管理、MQTT网关配置与热水器全量遥测实时上报引擎"
+init: false
 arch:
   - aarch64
   - amd64
   - armv7
-init: false
-startup: services
-boot: auto
-hassio_api: true
-hassio_role: manager
-homeassistant_api: true
+  - i386
 ingress: true
 ingress_port: 8099
-panel_icon: "mdi:qrcode"
+panel_icon: "mdi:qrcode-scan"
 panel_title: "二维码生成器"
+homeassistant_api: true
+hassio_api: true
+hassio_role: "manager"
 map:
   - share:rw
-  - config:rw
 options:
-  mqtt_host: "3.106.110.147:1883"
-  mqtt_user: "heater_device"
-  mqtt_pass: "Heater@2026_IoT#88"
-  cloud_register_url: "https://120426.top/api/factory/register"
-  report_interval: 10
-  switch_entity: "switch.hotwater1"
-  voltage_entity: "sensor.hotwater1_voltage"
-  current_entity: "sensor.hotwater1_current"
-  power_entity: "sensor.hotwater1_power"
-  today_kwh_entity: "sensor.hotwater1_energy_today"
-  month_kwh_entity: "sensor.hotwater1_energy_month"
-  yesterday_kwh_entity: "sensor.hotwater1_energy_yesterday"
-  total_kwh_entity: "sensor.hotwater1_total_energy"
-  extra_entities: []
+  device_sn: ""
+  cloud_domain: "https://120426.top"
+  mqtt_broker_host: "3.106.110.147"
+  mqtt_broker_port: 1883
+  mqtt_username: "heater_device"
+  mqtt_password: ""
+  report_interval_sec: 10
 schema:
-  mqtt_host: str
-  mqtt_user: str
-  mqtt_pass: password
-  cloud_register_url: str
-  report_interval: int(5,300)
-  switch_entity: str
-  voltage_entity: str
-  current_entity: str
-  power_entity: str
-  today_kwh_entity: str
-  month_kwh_entity: str
-  yesterday_kwh_entity: str
-  total_kwh_entity: str
-  extra_entities:
-    - str
+  device_sn: str?
+  cloud_domain: str
+  mqtt_broker_host: str
+  mqtt_broker_port: int
+  mqtt_username: str
+  mqtt_password: str?
+  report_interval_sec: int
