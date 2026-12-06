@@ -2,7 +2,7 @@ import os
 import random
 import string
 import requests
-from flask import Flask, render_template_string, redirect, url_for
+from flask import Flask, render_template_string, redirect
 
 app = Flask(__name__)
 
@@ -58,15 +58,17 @@ notifications false
             except Exception as e:
                 print(f"重启 Mosquitto 提醒: {e}")
 
-def get_or_init_sn():
+def get_or_init_sn(sync_bridge=False):
+    sn = ""
     if os.path.exists(SN_FILE):
         with open(SN_FILE, "r", encoding="utf-8") as f:
             sn = f.read().strip()
-        if sn:
-            return sn
-    new_sn = generate_new_sn()
-    apply_sn_and_bridge(new_sn, force_restart_mqtt=True)
-    return new_sn
+    if not sn:
+        sn = generate_new_sn()
+        sync_bridge = True
+    if sync_bridge:
+        apply_sn_and_bridge(sn, force_restart_mqtt=True)
+    return sn
 
 HTML_PAGE = """
 <!DOCTYPE html>
@@ -93,7 +95,7 @@ HTML_PAGE = """
       <img src="https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=https://120426.top/?sn={{ sn }}" alt="绑定二维码">
       <p style="font-size: 13px; color: #555;">绑定链接：https://120426.top/?sn={{ sn }}</p>
     </div>
-    <form method="post" action="{{ url_for('regenerate') }}">
+    <form method="post" action="regenerate">
       <button type="submit" class="btn btn-primary">🔄 重新生成新串码并同步云端</button>
     </form>
     <button onclick="window.print()" class="btn btn-outline">🖨️ 打印当前二维码贴纸</button>
@@ -104,15 +106,15 @@ HTML_PAGE = """
 
 @app.route("/")
 def index():
-    sn = get_or_init_sn()
+    sn = get_or_init_sn(sync_bridge=False)
     return render_template_string(HTML_PAGE, sn=sn)
 
 @app.route("/regenerate", methods=["POST"])
 def regenerate():
     new_sn = generate_new_sn()
     apply_sn_and_bridge(new_sn, force_restart_mqtt=True)
-    return redirect(url_for("index"))
+    return redirect("./")
 
 if __name__ == "__main__":
-    get_or_init_sn()
+    get_or_init_sn(sync_bridge=True)
     app.run(host="0.0.0.0", port=8099)
