@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.5.3
+
+- 修复启动时 ModuleNotFoundError: requests：Alpine 的 py3-* 依赖与 /usr/local Python 不共享安装目录；所有依赖统一通过 apk 安装，启动固定使用 /usr/bin/python3。
+- 构建时检查 Flask、requests、qrcode、Pillow 导入及 PNG 二维码生成，缺少依赖时直接终止构建。
+- 启动使用 exec 与无缓冲日志，保留 1.5.2 配置和设备编号。
+
 ## 1.5.2
 
 - 保存前检查 Mosquitto 自定义配置是否启用；Supervisor HTTP/业务错误不再误报成功。
