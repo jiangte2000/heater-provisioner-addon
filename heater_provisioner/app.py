@@ -19,18 +19,32 @@ BRIDGE_CONF = "/share/mosquitto/thingsboard_bridge.conf"
 LOCAL_MQTT_HOST = "core-mosquitto"
 LOCAL_MQTT_PORT = 1883
 
+# 热水器专属核心字段定义（标题、配置键名、默认实体ID、单位）
+CORE_HEATER_FIELDS = [
+    {"key": "switch_entity", "title": "热水器开关状态 (Switch)", "default": "switch.hotwater1", "unit": "", "json_key": "switch_state", "is_float": False},
+    {"key": "voltage_entity", "title": "当前电压 (Voltage)", "default": "sensor.hotwater1_voltage", "unit": "V", "json_key": "voltage_v", "is_float": True},
+    {"key": "current_entity", "title": "当前电流 (Current)", "default": "sensor.hotwater1_current", "unit": "A", "json_key": "current_a", "is_float": True},
+    {"key": "power_entity", "title": "当前功率 (Power)", "default": "sensor.hotwater1_power", "unit": "W", "json_key": "power_w", "is_float": True},
+    {"key": "today_kwh_entity", "title": "今日用电量 (Today)", "default": "sensor.hotwater1_energy_today", "unit": "kWh", "json_key": "today_kwh", "is_float": True},
+    {"key": "month_kwh_entity", "title": "本月用电量 (Month)", "default": "sensor.hotwater1_energy_month", "unit": "kWh", "json_key": "month_kwh", "is_float": True},
+    {"key": "yesterday_kwh_entity", "title": "昨日用电量 (Yesterday)", "default": "sensor.hotwater1_energy_yesterday", "unit": "kWh", "json_key": "yesterday_kwh", "is_float": True},
+    {"key": "total_kwh_entity", "title": "历史总用电量 (Total)", "default": "sensor.hotwater1_total_energy", "unit": "kWh", "json_key": "total_kwh", "is_float": True},
+]
+
 
 def get_effective_settings():
-    """合并原生配置页(/data/options.json)与网页可视化保存的自定义配置"""
+    """读取并合并原生配置页与网页可视化保存的配置"""
     settings = {
         "mqtt_host": "3.106.110.147:1883",
         "mqtt_user": "heater_device",
         "mqtt_pass": "Heater@2026_IoT#88",
         "cloud_register_url": "https://120426.top/api/factory/register",
         "report_interval": 10,
-        "auto_discover_heater": True,
         "extra_entities": [],
     }
+    for f in CORE_HEATER_FIELDS:
+        settings[f["key"]] = f["default"]
+
     if os.path.exists(OPTIONS_FILE):
         try:
             with open(OPTIONS_FILE, "r", encoding="utf-8") as f:
@@ -61,21 +75,22 @@ def save_custom_settings(new_data):
 
     token = os.environ.get("SUPERVISOR_TOKEN")
     if token:
+        options_payload = {
+            "mqtt_host": current["mqtt_host"],
+            "mqtt_user": current["mqtt_user"],
+            "mqtt_pass": current["mqtt_pass"],
+            "cloud_register_url": current["cloud_register_url"],
+            "report_interval": int(current["report_interval"]),
+            "extra_entities": current["extra_entities"],
+        }
+        for f in CORE_HEATER_FIELDS:
+            options_payload[f["key"]] = current[f["key"]]
+
         try:
             requests.post(
                 "http://supervisor/addons/self/options",
                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                json={
-                    "options": {
-                        "mqtt_host": current["mqtt_host"],
-                        "mqtt_user": current["mqtt_user"],
-                        "mqtt_pass": current["mqtt_pass"],
-                        "cloud_register_url": current["cloud_register_url"],
-                        "report_interval": int(current["report_interval"]),
-                        "auto_discover_heater": bool(current["auto_discover_heater"]),
-                        "extra_entities": current["extra_entities"],
-                    }
-                },
+                json={"options": options_payload},
                 timeout=5,
             )
         except Exception as e:
@@ -160,96 +175,156 @@ def fetch_ha_states():
 
 
 def collect_heater_telemetry(sn):
+    """采集热水器 8 大核心实体 + 自定义扩展实体"""
     cfg = get_effective_settings()
-    auto_discover = cfg.get("auto_discover_heater", True)
-    extra_set = set(e.strip() for e in cfg.get("extra_entities", []) if e and e.strip())
-
     states = fetch_ha_states()
     if not states:
         return None
 
+    state_map = {item.get("entity_id", ""): item for item in states}
+    extra_list = [e.strip() for e in cfg.get("extra_entities", []) if e and e.strip()]
+
     payload = {
         "sn": sn,
         "timestamp": int(time.time()),
-        "current_temp": None,
-        "target_temp": None,
-        "mode": "unknown",
-        "power_w": 0.0,
-        "energy_kwh": 0.0,
         "entities": {},
     }
 
-    for item in states:
-        eid = item.get("entity_id", "")
-        state_val = item.get("state")
+    # 1. 采集 8 个热水器核心专属实体（完全对齐原自动化字段格式）
+    for f in CORE_HEATER_FIELDS:
+        eid = (cfg.get(f["key"]) or "").strip()
+        item = state_map.get(eid)
+        raw_val = item.get("state") if item else None
+
+        if f["is_float"]:
+            try:
+                val = float(raw_val)
+            except (ValueError, TypeError):
+                val = 0.0
+        else:
+            val = raw_val if raw_val is not None else "unknown"
+
+        payload[f["json_key"]] = val
+
+    # 兼容云端后端的 energy_kwh 默认计费字段
+    payload["energy_kwh"] = payload.get("today_kwh", 0.0)
+
+    # 2. 采集额外自定义扩展实体
+    for eid in extra_list:
+        item = state_map.get(eid)
+        if not item:
+            continue
+        raw_val = item.get("state")
         attrs = item.get("attributes", {})
         unit = attrs.get("unit_of_measurement", "")
+        try:
+            parsed_val = float(raw_val)
+        except (ValueError, TypeError):
+            parsed_val = raw_val
 
-        if auto_discover:
-            if eid.startswith("water_heater."):
-                payload["mode"] = state_val
-                payload["current_temp"] = attrs.get("current_temperature")
-                payload["target_temp"] = attrs.get("temperature")
-            elif eid.startswith("sensor.") and unit == "W" and (
-                "heater" in eid or "water" in eid or "热水" in str(attrs)
-            ):
-                try:
-                    payload["power_w"] = float(state_val)
-                except (ValueError, TypeError):
-                    pass
-            elif eid.startswith("sensor.") and unit == "kWh" and (
-                "heater" in eid or "water" in eid or "热水" in str(attrs)
-            ):
-                try:
-                    payload["energy_kwh"] = float(state_val)
-                except (ValueError, TypeError):
-                    pass
-
-        if eid in extra_set:
-            parsed_val = state_val
-            try:
-                parsed_val = float(state_val)
-            except (ValueError, TypeError):
-                pass
-
-            payload["entities"][eid] = {
-                "value": parsed_val,
-                "unit": unit,
-                "friendly_name": attrs.get("friendly_name", eid),
-            }
-            payload[eid.replace(".", "_")] = parsed_val
+        payload["entities"][eid] = {
+            "value": parsed_val,
+            "unit": unit,
+            "friendly_name": attrs.get("friendly_name", eid),
+        }
+        payload[eid.replace(".", "_")] = parsed_val
 
     return payload
 
 
+def publish_telemetry_now(sn, data):
+    """立即向云端上报一条遥测数据（同时发往 aws/out/telemetry 与 aws/out/report）"""
+    cfg = get_effective_settings()
+    msg_str = json.dumps(data, ensure_ascii=False)
+    try:
+        client = mqtt.Client(client_id="local_heater_gateway")
+        client.connect(LOCAL_MQTT_HOST, LOCAL_MQTT_PORT, 60)
+        client.publish("aws/out/telemetry", msg_str, qos=1)
+        client.publish("aws/out/report", msg_str, qos=1)
+        client.disconnect()
+    except Exception:
+        host_parts = cfg["mqtt_host"].split(":")
+        c_host = host_parts[0]
+        c_port = int(host_parts[1]) if len(host_parts) > 1 else 1883
+        cloud_client = mqtt.Client(client_id=f"{sn}_gw")
+        cloud_client.username_pw_set(cfg["mqtt_user"], cfg["mqtt_pass"])
+        cloud_client.connect(c_host, c_port, 60)
+        cloud_client.publish(f"devices/{sn}/telemetry", msg_str, qos=1)
+        cloud_client.publish(f"devices/{sn}/report", msg_str, qos=1)
+        cloud_client.disconnect()
+
+
+def handle_cloud_command(payload_str):
+    """接收云端下发的远程控制指令并执行 HA 服务"""
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        return
+    try:
+        cmd = json.loads(payload_str)
+    except Exception:
+        return
+
+    cfg = get_effective_settings()
+    switch_eid = (cfg.get("switch_entity") or "switch.hotwater1").strip()
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    # 支持 {"power": "on"/"off"} 或 {"switch": "on"/"off"} 或 {"state": "on"/"off"}
+    action_val = str(cmd.get("power") or cmd.get("switch") or cmd.get("state") or "").lower()
+    if action_val in ("on", "true", "1", "turn_on"):
+        requests.post("http://supervisor/core/api/services/switch/turn_on", headers=headers, json={"entity_id": switch_eid}, timeout=5)
+    elif action_val in ("off", "false", "0", "turn_off"):
+        requests.post("http://supervisor/core/api/services/switch/turn_off", headers=headers, json={"entity_id": switch_eid}, timeout=5)
+
+
+def cloud_command_listener():
+    """后台监听本地 Mosquitto 桥接下来的云端指令 (aws/in/config)"""
+    time.sleep(10)
+    while True:
+        try:
+            sub_client = mqtt.Client(client_id="local_heater_cmd_listener")
+
+            def on_connect(c, userdata, flags, rc):
+                c.subscribe("aws/in/config")
+
+            def on_message(c, userdata, msg):
+                handle_cloud_command(msg.payload.decode("utf-8", errors="replace"))
+
+            sub_client.on_connect = on_connect
+            sub_client.on_message = on_message
+            sub_client.connect(LOCAL_MQTT_HOST, LOCAL_MQTT_PORT, 60)
+            sub_client.loop_forever()
+        except Exception as e:
+            print(f"[指令监听重连提醒] {e}")
+            time.sleep(5)
+
+
 def telemetry_worker():
+    """周期定时上报 + 开关状态变化瞬间触发上报（100% 替代原 HA 自动化）"""
     time.sleep(8)
-    client = mqtt.Client(client_id="local_heater_gateway")
+    last_switch_state = None
+    last_report_time = 0.0
 
     while True:
         cfg = get_effective_settings()
         interval = max(5, int(cfg.get("report_interval", 10)))
+        now = time.time()
+
         try:
             sn = get_or_init_sn(sync_bridge=False)
             data = collect_heater_telemetry(sn)
             if data:
-                try:
-                    client.connect(LOCAL_MQTT_HOST, LOCAL_MQTT_PORT, 60)
-                    client.publish("aws/out/report", json.dumps(data, ensure_ascii=False), qos=1)
-                    client.disconnect()
-                except Exception:
-                    host_parts = cfg["mqtt_host"].split(":")
-                    c_host = host_parts[0]
-                    c_port = int(host_parts[1]) if len(host_parts) > 1 else 1883
-                    cloud_client = mqtt.Client(client_id=f"{sn}_gw")
-                    cloud_client.username_pw_set(cfg["mqtt_user"], cfg["mqtt_pass"])
-                    cloud_client.connect(c_host, c_port, 60)
-                    cloud_client.publish(f"devices/{sn}/report", json.dumps(data, ensure_ascii=False), qos=1)
-                    cloud_client.disconnect()
+                curr_switch = data.get("switch_state")
+                switch_changed = (last_switch_state is not None and curr_switch != last_switch_state)
+                time_due = (now - last_report_time >= interval)
+
+                if switch_changed or time_due:
+                    publish_telemetry_now(sn, data)
+                    last_switch_state = curr_switch
+                    last_report_time = now
         except Exception as e:
             print(f"[遥测上报循环提醒] {e}")
 
-        time.sleep(interval)
+        time.sleep(1)  # 每秒检测一次开关状态变化，实现状态变化即刻上报
 
 
 HTML_PAGE = """
@@ -257,229 +332,12 @@ HTML_PAGE = """
 <html>
 <head>
   <meta charset="utf-8">
-  <title>二维码生成器与网关配置台</title>
+  <title>二维码生成器与热水器网关控制台</title>
   <style>
     * { box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f0f2f5; margin: 0; padding: 20px; color: #1f2937; }
-    .container { max-width: 960px; margin: 0 auto; display: grid; grid-template-columns: 1fr 1.2fr; gap: 20px; }
-    @media (max-width: 800px) { .container { grid-template-columns: 1fr; } }
-    .card { background: #fff; padding: 24px; border-radius: 12px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
-    .card h3 { margin-top: 0; border-bottom: 1px solid #eee; padding-bottom: 12px; font-size: 17px; display: flex; align-items: center; justify-content: space-between; }
-    .badge { display: inline-block; background: #e6f4ea; color: #137333; padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; }
-    .sn-display { font-size: 26px; font-weight: bold; color: #1a73e8; letter-spacing: 2px; margin: 12px 0; padding: 12px; background: #e8f0fe; border-radius: 8px; text-align: center; }
-    .qr-box { text-align: center; margin: 16px 0; }
-    .form-group { margin-bottom: 14px; text-align: left; }
-    .form-group label { display: block; font-size: 13px; font-weight: 600; color: #374151; margin-bottom: 5px; }
-    .form-control { width: 100%; padding: 9px 12px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
-    .btn { display: inline-block; padding: 10px 16px; font-size: 14px; font-weight: 500; border: none; border-radius: 6px; cursor: pointer; text-align: center; }
-    .btn-primary { background: #1a73e8; color: #fff; width: 100%; }
-    .btn-primary:hover { background: #1557b0; }
-    .btn-secondary { background: #f3f4f6; color: #374151; border: 1px solid #d1d5db; }
-    .btn-danger { background: #fee2e2; color: #b91c1c; }
-    .entity-list { max-height: 360px; overflow-y: auto; border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px; background: #fafafa; }
-    .entity-item { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid #eee; background: #fff; margin-bottom: 4px; border-radius: 6px; }
-    .entity-item:last-child { border-bottom: none; margin-bottom: 0; }
-    .entity-info { display: flex; align-items: center; gap: 10px; overflow: hidden; }
-    .entity-name { font-size: 13px; font-weight: 600; color: #111827; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .entity-id { font-size: 11px; color: #6b7280; font-family: monospace; }
-    .entity-val { font-size: 12px; font-weight: 600; color: #059669; background: #ecfdf5; padding: 2px 8px; border-radius: 4px; white-space: nowrap; }
-    .search-box { margin-bottom: 8px; }
-    .notice { background: #eff6ff; color: #1e40af; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 16px; text-align: center; }
-    .pwd-wrap { display: flex; gap: 6px; }
-  </style>
-</head>
-<body>
-  {% if msg %}
-  <div class="notice" style="max-width:960px; margin: 0 auto 16px auto;">✅ {{ msg }}</div>
-  {% endif %}
-
-  <div class="container">
-    <!-- 左侧：出厂串码与二维码卡片 -->
-    <div class="card">
-      <h3>
-        <span>🏭 设备身份与二维码</span>
-        <span class="badge">● 在线运行中</span>
-      </h3>
-
-      <div class="sn-display">{{ sn }}</div>
-
-      <div class="qr-box">
-        <img src="https://api.qrserver.com/v1/create-qr-code/?size=170x170&data=https://120426.top/?sn={{ sn }}" alt="绑定二维码">
-        <p style="font-size: 12px; color: #6b7280; margin-top: 8px;">绑定链接：https://120426.top/?sn={{ sn }}</p>
-      </div>
-
-      <div style="display:flex; gap:8px; margin-bottom: 18px;">
-        <button type="button" onclick="window.print()" class="btn btn-secondary" style="flex:1;">🖨️ 打印二维码贴纸</button>
-        <form method="post" action="regenerate" style="flex:1;" onsubmit="return confirm('确定要重新随机生成新串码吗？旧二维码贴纸将失效！');">
-          <button type="submit" class="btn btn-danger" style="width:100%;">🔄 随机换新码</button>
-        </form>
-      </div>
-
-      <form method="post" action="update_sn" style="border-top: 1px dashed #e5e7eb; padding-top: 14px;">
-        <div class="form-group">
-          <label>✏️ 手动指定/修改设备串码 (SN)</label>
-          <div style="display:flex; gap:8px;">
-            <input type="text" name="custom_sn" class="form-control" value="{{ sn }}" placeholder="例如: HW-XXXX-XXXX" required>
-            <button type="submit" class="btn btn-secondary" style="white-space:nowrap;">应用串码</button>
-          </div>
-          <span style="font-size:11px; color:#6b7280;">适用于返修换机继承原客户串码，保存后自动同步云端与MQTT。</span>
-        </div>
-      </form>
-    </div>
-
-    <!-- 右侧：MQTT 参数与动态实体勾选配置 -->
-    <div class="card">
-      <h3>
-        <span>⚙️ MQTT 网关与上报实体配置</span>
-        <span style="font-size:12px; color:#6b7280;">每 {{ cfg.report_interval }} 秒上报</span>
-      </h3>
-
-      <form method="post" action="save_config">
-        <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 10px;">
-          <div class="form-group">
-            <label>🌐 MQTT 云端地址 (Host:Port)</label>
-            <input type="text" name="mqtt_host" class="form-control" value="{{ cfg.mqtt_host }}" required>
-          </div>
-          <div class="form-group">
-            <label>⏱️ 上报周期 (秒)</label>
-            <input type="number" name="report_interval" class="form-control" min="5" max="300" value="{{ cfg.report_interval }}" required>
-          </div>
-        </div>
-
-        <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 10px;">
-          <div class="form-group">
-            <label>👤 MQTT 认证账号</label>
-            <input type="text" name="mqtt_user" class="form-control" value="{{ cfg.mqtt_user }}" required>
-          </div>
-          <div class="form-group">
-            <label>🔑 MQTT 认证密码</label>
-            <div class="pwd-wrap">
-              <input type="password" id="mqtt_pass" name="mqtt_pass" class="form-control" value="{{ cfg.mqtt_pass }}" required>
-              <button type="button" class="btn btn-secondary" style="padding:0 10px;" onclick="togglePwd()">👁️</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
-            <input type="checkbox" name="auto_discover_heater" value="1" {% if cfg.auto_discover_heater %}checked{% endif %}>
-            <span>自动采集基础热水器实体 (water_heater.* / 功率 / 用电量)</span>
-          </label>
-        </div>
-
-        <div class="form-group">
-          <label>📡 选择要额外上报到云端的实体 (勾选即可，支持搜索)</label>
-          <input type="text" id="entitySearch" class="form-control search-box" placeholder="🔍 输入实体名称或 ID 过滤 (例如: temp, power, sensor)..." onkeyup="filterEntities()">
-          <div class="entity-list" id="entityList">
-            {% for ent in all_entities %}
-            <label class="entity-item" data-search="{{ ent.friendly_name|lower }} {{ ent.entity_id|lower }}">
-              <div class="entity-info">
-                <input type="checkbox" name="selected_entities" value="{{ ent.entity_id }}" {% if ent.entity_id in cfg.extra_entities %}checked{% endif %}>
-                <div>
-                  <div class="entity-name">{{ ent.friendly_name }}</div>
-                  <div class="entity-id">{{ ent.entity_id }}</div>
-                </div>
-              </div>
-              <span class="entity-val">{{ ent.state }} {{ ent.unit }}</span>
-            </label>
-            {% endfor %}
-          </div>
-        </div>
-
-        <button type="submit" class="btn btn-primary">💾 保存所有配置并立即同步重启网关</button>
-      </form>
-    </div>
-  </div>
-
-  <script>
-    function togglePwd() {
-      var p = document.getElementById("mqtt_pass");
-      p.type = (p.type === "password") ? "text" : "password";
-    }
-    function filterEntities() {
-      var kw = document.getElementById("entitySearch").value.toLowerCase();
-      var items = document.querySelectorAll(".entity-item");
-      items.forEach(function(item) {
-        var text = item.getAttribute("data-search");
-        item.style.display = text.indexOf(kw) > -1 ? "flex" : "none";
-      });
-    }
-  </script>
-</body>
-</html>
-"""
-
-
-@app.route("/")
-def index():
-    sn = get_or_init_sn(sync_bridge=False)
-    cfg = get_effective_settings()
-    msg = request.args.get("msg", "")
-
-    raw_states = fetch_ha_states()
-    all_entities = []
-    for item in raw_states:
-        eid = item.get("entity_id", "")
-        # 过滤掉纯系统内部辅助实体，重点展示传感器、开关、热水器、数字、气候等常用设备实体
-        if eid.split(".")[0] in ("sensor", "water_heater", "switch", "binary_sensor", "number", "select", "climate"):
-            attrs = item.get("attributes", {})
-            all_entities.append({
-                "entity_id": eid,
-                "friendly_name": attrs.get("friendly_name", eid),
-                "state": item.get("state", ""),
-                "unit": attrs.get("unit_of_measurement", ""),
-            })
-    all_entities.sort(key=lambda x: (x["entity_id"] not in cfg.get("extra_entities", []), x["entity_id"]))
-
-    return render_template_string(
-        HTML_PAGE,
-        sn=sn,
-        cfg=cfg,
-        all_entities=all_entities,
-        msg=msg,
-    )
-
-
-@app.route("/regenerate", methods=["POST"])
-def regenerate():
-    new_sn = generate_new_sn()
-    apply_sn_and_bridge(new_sn, force_restart_mqtt=True)
-    return redirect("./?msg=已随机生成新串码并同步云端与MQTT桥接")
-
-
-@app.route("/update_sn", methods=["POST"])
-def update_sn():
-    custom_sn = (request.form.get("custom_sn") or "").strip().upper()
-    if custom_sn:
-        apply_sn_and_bridge(custom_sn, force_restart_mqtt=True)
-    return redirect("./?msg=设备串码已更新并同步至云端与MQTT")
-
-
-@app.route("/save_config", methods=["POST"])
-def save_config():
-    mqtt_host = (request.form.get("mqtt_host") or "3.106.110.147:1883").strip()
-    mqtt_user = (request.form.get("mqtt_user") or "heater_device").strip()
-    mqtt_pass = (request.form.get("mqtt_pass") or "Heater@2026_IoT#88").strip()
-    report_interval = max(5, min(300, int(request.form.get("report_interval") or 10)))
-    auto_discover = bool(request.form.get("auto_discover_heater"))
-    selected_entities = request.form.getlist("selected_entities")
-
-    save_custom_settings({
-        "mqtt_host": mqtt_host,
-        "mqtt_user": mqtt_user,
-        "mqtt_pass": mqtt_pass,
-        "report_interval": report_interval,
-        "auto_discover_heater": auto_discover,
-        "extra_entities": selected_entities,
-    })
-
-    sn = get_or_init_sn(sync_bridge=False)
-    apply_sn_and_bridge(sn, force_restart_mqtt=True)
-    return redirect("./?msg=所有MQTT参数与勾选实体已保存，网关配置已同步生效")
-
-
-if __name__ == "__main__":
-    get_or_init_sn(sync_bridge=True)
-    t = threading.Thread(target=telemetry_worker, daemon=True)
-    t.start()
-    app.run(host="0.0.0.0", port=8099)
+    .layout { max-width: 1180px; margin: 0 auto; display: grid; grid-template-columns: 360px 1fr; gap: 20px; }
+    @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+    .card { background: #fff; padding: 22px; border-radius: 12px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); margin-bottom: 20px; }
+    .card h3 { margin: 0 0 14px 0; border-bottom: 1px solid #eee; padding-bottom: 10px; font-size: 16px; display: flex; align-items: center; justify-content: space-between; }
+    .badge { display: inline-block; background: #e6f4ea; color: #137333; padding: 3px 10px; border-radius: 20px; font-size: 12px; font-weight: 600
