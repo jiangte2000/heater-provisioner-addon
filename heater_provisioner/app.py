@@ -42,6 +42,11 @@ DEFAULT_CORE_ENTITIES = {
 state_lock = threading.RLock()
 config_lock = threading.Lock()
 report_lock = threading.Lock()
+control_lock = threading.Lock()
+control_listener_ready = False
+CONTROL_JOURNAL = "/data/heater_cloud_commands.json"
+CONTROL_SENSOR = "sensor.kinetic_wattworth_hourly_temperature"
+last_control_ack = None
 last_bridge_status = {"ok": False, "message": "尚未检查桥接配置"}
 last_reported_switch_state = None
 last_report_time = "尚未上报"
@@ -358,6 +363,119 @@ def publish_local_mqtt(topic, payload_dict):
         return False, str(e)
 
 
+def cloud_control_state(states, state_data):
+    sensor=states.get(CONTROL_SENSOR) or {}
+    attributes=sensor.get("attributes") or {}
+    configured=state_data.get("core_entities",{}).get("switch","")
+    matches=bool(configured and attributes.get("switch_entity")==configured)
+    supported=bool(control_listener_ready and attributes.get("protocol")==1 and attributes.get("available") and matches)
+    reason="" if supported else "请更新二维码生成器及HA模式控制模块" if not attributes else "模式控制连接尚未就绪" if not control_listener_ready else "控制实体与HA热水器设置不一致" if not matches else "HA模式控制暂不可用"
+    return {"protocol":1,"available":supported,"mode":attributes.get("mode"),
+            "revision":attributes.get("revision"),"managed":attributes.get("managed",False),
+            "program":attributes.get("program"),"time_zone":attributes.get("time_zone"),
+            "current_temperature":attributes.get("current_temperature"),"reason":reason,
+            "command":last_control_ack}
+
+
+def ha_ws_call(message):
+    import websocket
+    connection=websocket.create_connection("ws://supervisor/core/websocket",timeout=22,enable_multithread=True)
+    try:
+        if json.loads(connection.recv()).get("type")!="auth_required":raise ValueError("HA认证握手未就绪")
+        connection.send(json.dumps({"type":"auth","access_token":SUPERVISOR_TOKEN}))
+        if json.loads(connection.recv()).get("type")!="auth_ok":raise ValueError("HA认证未通过")
+        connection.send(json.dumps({"id":1,**message},ensure_ascii=False))
+        while True:
+            response=json.loads(connection.recv())
+            if response.get("id")==1 and response.get("type")=="result":
+                if not response.get("success"):raise ValueError((response.get("error") or {}).get("message","HA未确认控制设置"))
+                return response.get("result")
+    finally:connection.close()
+
+
+def process_cloud_command(payload, retained=False):
+    global last_control_ack
+    if retained:return
+    if not isinstance(payload,dict):return
+    state_data=load_state()
+    if payload.get("sn")!=state_data["device_sn"] or payload.get("action")!="set_control":return
+    command_id=payload.get("command_id","")
+    if not re.fullmatch(r"[a-f0-9-]{36}",command_id):return
+    now=time.time()
+    issued,expires=payload.get("issued_at"),payload.get("expires_at")
+    if not isinstance(issued,(int,float)) or not isinstance(expires,(int,float)) or not issued-5<=now<=expires or not 0<expires-issued<=90:return
+    with control_lock:
+        try:
+            try:
+                with open(CONTROL_JOURNAL,encoding="utf-8") as stream:journal=json.load(stream)
+            except FileNotFoundError:journal=[]
+            if not isinstance(journal,list):raise ValueError("控制记录损坏，未执行指令")
+            previous=next((item for item in journal if item.get('id')==command_id),None)
+            if previous:
+                last_control_ack=previous if previous.get('status') in ('applied','failed') else {**previous,'status':'failed','message':'上次操作未确认，请重新读取'}
+            else:
+                mode=payload.get('mode');program=payload.get('program');revision=payload.get('revision')
+                if mode not in (None,'smart','always_on') or type(revision) is not int or (mode is None and program is None):raise ValueError("模式指令格式不正确")
+                states=fetch_all_ha_states()
+                info=cloud_control_state(states,state_data)
+                if not info['available']:raise ValueError(info['reason'])
+                entry={'id':command_id,'status':'processing','message':'主机正在保存设置'}
+                journal=journal[-63:]+[entry]
+                atomic_write(CONTROL_JOURNAL,json.dumps(journal,ensure_ascii=False))
+                body={'type':'kinetic_dashboard/hot_water/cloud_control/save','revision':revision,
+                      'expected_switch':state_data['core_entities']['switch']}
+                if mode is not None:body['mode']=mode
+                if program is not None:body['program']=program
+                result=ha_ws_call(body)
+                if not isinstance(result,dict) or (mode is not None and not result.get('managed')) or result.get('revision')!=revision+1 or (mode is not None and result.get('mode')!=mode):raise ValueError('主机未确认请求的设置')
+                entry.update(status='applied',message='主机已确认设置')
+                atomic_write(CONTROL_JOURNAL,json.dumps(journal,ensure_ascii=False))
+                last_control_ack=dict(entry)
+        except Exception as exc:
+            last_control_ack={'id':command_id,'status':'failed','message':str(exc)[:180]}
+            try:
+                remaining=[item for item in journal if item.get('id')!=command_id] if 'journal' in locals() and isinstance(journal,list) else []
+                atomic_write(CONTROL_JOURNAL,json.dumps(remaining[-63:]+[last_control_ack],ensure_ascii=False))
+            except OSError:pass
+    collect_and_report(reason='control_ack')
+
+
+def cloud_command_worker():
+    global control_listener_ready
+    import websocket
+    while True:
+        connection=None
+        try:
+            connection=websocket.create_connection("ws://supervisor/core/websocket",timeout=20,enable_multithread=True)
+            if json.loads(connection.recv()).get('type')!='auth_required':raise ValueError('HA握手未就绪')
+            connection.send(json.dumps({'type':'auth','access_token':SUPERVISOR_TOKEN}))
+            if json.loads(connection.recv()).get('type')!='auth_ok':raise ValueError('HA认证未通过')
+            connection.send(json.dumps({'id':1,'type':'mqtt/subscribe','topic':'aws/in/config','qos':1}))
+            while True:
+                try:response=json.loads(connection.recv())
+                except websocket.WebSocketTimeoutException:
+                    connection.ping();continue
+                if response.get('id')!=1:continue
+                if response.get('type')=='result':
+                    if not response.get('success'):raise ValueError('MQTT控制订阅未确认')
+                    control_listener_ready=True
+                    collect_and_report(reason='control_ready')
+                elif response.get('type')=='event':
+                    event=response.get('event') or {}
+                    if event.get('topic')=='aws/in/config':
+                        try:payload=json.loads(event.get('payload',''))
+                        except (ValueError,TypeError):continue
+                        process_cloud_command(payload,bool(event.get('retain')))
+        except Exception as exc:
+            print('[Cloud control] Reconnecting:',type(exc).__name__,flush=True)
+        finally:
+            control_listener_ready=False
+            if connection:
+                try:connection.close()
+                except Exception:pass
+        time.sleep(5)
+
+
 def collect_and_report(reason="periodic"):
     with report_lock:
         return _collect_and_report(reason)
@@ -388,6 +506,7 @@ def _collect_and_report(reason="periodic"):
         "current_a": values["current"], "power_w": values["power"],
         **{key: values[key] for key in ("today_kwh", "month_kwh", "yesterday_kwh", "total_kwh")},
         "water_temp_c": values["water_temp"], "entities": {}, "warnings": warnings,
+        "cloud_control": cloud_control_state(states_map,state_data),
     }
 
     for eid in custom_list:
@@ -950,6 +1069,7 @@ if __name__ == "__main__":
     except (ValueError, OSError) as exc:
         last_bridge_status = {"ok": False, "message": str(exc)}
         print("[Bridge] " + str(exc), flush=True)
+    threading.Thread(target=cloud_command_worker,daemon=True).start()
     t = threading.Thread(target=telemetry_worker, daemon=True)
     t.start()
     app.run(host="0.0.0.0", port=8099, debug=False)
