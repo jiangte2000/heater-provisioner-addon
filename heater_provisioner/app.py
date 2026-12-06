@@ -5,9 +5,12 @@ import base64
 import random
 import string
 import threading
-import subprocess
+import math
+import re
+import tempfile
+from urllib.parse import urlsplit
 from io import BytesIO
-from datetime import datetime
+from datetime import datetime, timezone
 
 import requests
 import qrcode
@@ -36,7 +39,10 @@ DEFAULT_CORE_ENTITIES = {
     "water_temp": "sensor.hotwater1_temperature",
 }
 
-state_lock = threading.Lock()
+state_lock = threading.RLock()
+config_lock = threading.Lock()
+report_lock = threading.Lock()
+last_bridge_status = {"ok": False, "message": "尚未检查桥接配置"}
 last_reported_switch_state = None
 last_report_time = "尚未上报"
 last_report_status = "等待首次上报"
@@ -60,6 +66,11 @@ def load_options():
 
 
 def load_state():
+    with state_lock:
+        return _load_state()
+
+
+def _load_state():
     opts = load_options()
     default_state = {
         "device_sn": opts.get("device_sn", "").strip(),
@@ -82,7 +93,7 @@ def load_state():
                         merged_core = dict(DEFAULT_CORE_ENTITIES)
                         merged_core.update(v)
                         default_state["core_entities"] = merged_core
-                    elif v is not None and v != "":
+                    elif v is not None:
                         default_state[k] = v
                 if "custom_entities" in saved and isinstance(saved["custom_entities"], list):
                     default_state["custom_entities"] = saved["custom_entities"]
@@ -96,11 +107,25 @@ def load_state():
     return default_state
 
 
+def atomic_write(path, content, mode=0o600):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix=".heater-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
 def save_state(state_data):
     with state_lock:
-        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state_data, f, ensure_ascii=False, indent=2)
+        atomic_write(STATE_FILE, json.dumps(state_data, ensure_ascii=False, indent=2, allow_nan=False))
 
 
 def ha_headers():
@@ -130,7 +155,8 @@ def parse_float(val):
     if s.lower() in ("unknown", "unavailable", "none", ""):
         return None
     try:
-        return round(float(s), 4)
+        value = float(s)
+        return value if math.isfinite(value) else None
     except ValueError:
         return None
 
@@ -146,16 +172,134 @@ def parse_switch_state(val):
     return s
 
 
-def apply_bridge_and_restart_mosquitto(state_data):
+def supervisor_request(method, path):
+    if not SUPERVISOR_TOKEN:
+        raise ValueError("缺少 Supervisor 访问权限")
+    try:
+        response = requests.request(method, SUPERVISOR_API_URL + path, headers=ha_headers(), timeout=20)
+        if response.status_code != 200:
+            raise ValueError(f"Supervisor 请求失败（HTTP {response.status_code}）")
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise ValueError("Supervisor 返回了无效响应") from exc
+        if not isinstance(result, dict):
+            raise ValueError("Supervisor 返回了无效响应")
+        if result.get("result") != "ok":
+            raise ValueError("Supervisor 未确认操作成功，请检查应用日志")
+        data = result.get("data", {})
+        if not isinstance(data, dict):
+            raise ValueError("Supervisor 返回了无效数据")
+        return data
+    except requests.RequestException as exc:
+        raise ValueError("无法连接 Supervisor，请检查服务状态") from exc
+
+
+def check_bridge_prerequisites():
+    info = supervisor_request("GET", "/addons/core_mosquitto/info")
+    customize = info.get("options", {}).get("customize", {})
+    if customize.get("active") is not True or customize.get("folder") != "mosquitto":
+        raise ValueError("请先在 Mosquitto 配置中设置 customize.active: true 和 customize.folder: mosquitto，再保存")
+    return info
+
+
+def validate_config(data, current):
+    if not isinstance(data, dict):
+        raise ValueError("配置必须是 JSON 对象")
+    result = dict(current)
+    for name in ("device_sn", "cloud_domain", "mqtt_broker_host", "mqtt_username", "mqtt_password"):
+        value = data.get(name, current[name])
+        if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError(f"{name} 必须是单行文本")
+        result[name] = value if name == "mqtt_password" else value.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", result["device_sn"]):
+        raise ValueError("设备串码须为 1–64 位字母、数字、下划线或短横线")
+    domain = urlsplit(result["cloud_domain"])
+    if domain.scheme not in ("https", "http") or not domain.hostname or domain.username or domain.password or domain.query or domain.fragment:
+        raise ValueError("云端域名必须是有效的 http/https 地址，不能含账号、查询参数或片段")
+    result["cloud_domain"] = result["cloud_domain"].rstrip("/")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", result["mqtt_broker_host"]):
+        raise ValueError("MQTT 地址须为主机名或 IPv4 地址，不含协议或端口")
+    for name, low, high in (("mqtt_broker_port", 1, 65535), ("report_interval_sec", 3, 3600)):
+        value = data.get(name, current[name])
+        if isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)) or not low <= int(value) <= high:
+            raise ValueError(f"{name} 必须是 {low}–{high} 之间的整数")
+        result[name] = int(value)
+    core = data.get("core_entities", current["core_entities"])
+    custom = data.get("custom_entities", current["custom_entities"])
+    if not isinstance(core, dict) or set(core) - set(DEFAULT_CORE_ENTITIES) or not isinstance(custom, list):
+        raise ValueError("实体配置格式不正确")
+    core = {**current["core_entities"], **core}
+    def entity(value):
+        if not isinstance(value, str) or (value.strip() and not re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", value.strip())):
+            raise ValueError("实体 ID 格式不正确")
+        return value.strip()
+    result["core_entities"] = {key: entity(value) for key, value in core.items()}
+    result["custom_entities"] = list(dict.fromkeys(entity(value) for value in custom if value != ""))
+    return result
+
+
+UNIT_FACTORS = {
+    "voltage": {"V": 1, "mV": .001},
+    "current": {"A": 1, "mA": .001},
+    "power": {"W": 1, "kW": 1000},
+    "energy": {"kWh": 1, "Wh": .001, "MWh": 1000},
+}
+
+
+def read_values(core, states):
+    values, warnings = {}, []
+    for key in DEFAULT_CORE_ENTITIES:
+        eid = core.get(key, "")
+        item = states.get(eid)
+        if not eid:
+            values[key] = "unknown" if key == "switch" else None
+            continue
+        if not item:
+            warnings.append(f"{key}: 找不到实体 {eid}")
+            values[key] = "unknown" if key == "switch" else None
+            continue
+        if key == "switch":
+            values[key] = parse_switch_state(item.get("state"))
+            if values[key] not in ("on", "off"):
+                warnings.append(f"{key}: 实体状态不可用")
+            continue
+        value = parse_float(item.get("state"))
+        unit = str(item.get("attributes", {}).get("unit_of_measurement", "")).strip()
+        if value is None:
+            warnings.append(f"{key}: 实体数值不可用")
+        elif key == "water_temp":
+            if unit in ("°C", "C", "℃"):
+                pass
+            elif unit in ("°F", "F", "℉"):
+                value = (value - 32) * 5 / 9
+            elif unit == "K":
+                value -= 273.15
+            else:
+                value = None
+                warnings.append(f"{key}: 温度单位缺失或不支持")
+        else:
+            factor = UNIT_FACTORS["energy" if key.endswith("_kwh") else key].get(unit)
+            if factor is None:
+                value = None
+                warnings.append(f"{key}: 单位缺失或不支持")
+            else:
+                value *= factor
+        values[key] = round(value, 6) if value is not None else None
+    return values, warnings
+
+
+def apply_bridge_and_restart_mosquitto(state_data, force_restart=False):
     sn = state_data["device_sn"]
     host = state_data["mqtt_broker_host"]
     port = state_data["mqtt_broker_port"]
     username = state_data["mqtt_username"]
     password = state_data["mqtt_password"]
 
+    check_bridge_prerequisites()
     os.makedirs(BRIDGE_DIR, exist_ok=True)
     conf_lines = [
-        "# Auto-generated by Heater Provisioner Add-on v1.5.0",
+        "# Auto-generated by Heater Provisioner Add-on v1.5.2",
         "connection aws_emqx_bridge",
         f"address {host}:{port}",
         f"remote_clientid {sn}",
@@ -177,21 +321,18 @@ def apply_bridge_and_restart_mosquitto(state_data):
         "",
     ])
 
-    with open(BRIDGE_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(conf_lines))
+    content = "\n".join(conf_lines)
+    if os.path.exists(BRIDGE_FILE):
+        with open(BRIDGE_FILE, encoding="utf-8") as stream:
+            unchanged = stream.read() == content
+    else:
+        unchanged = False
+    if unchanged and not force_restart:
+        return {"ok": True, "message": "桥接文件未变更；未重启 Mosquitto。云端接收尚未确认。"}
+    atomic_write(BRIDGE_FILE, content, mode=0o644)
 
-    print(f"[Bridge] 已同步更新 {BRIDGE_FILE} (SN={sn})", flush=True)
-
-    if SUPERVISOR_TOKEN:
-        try:
-            r = requests.post(
-                f"{SUPERVISOR_API_URL}/addons/core_mosquitto/restart",
-                headers=ha_headers(),
-                timeout=15,
-            )
-            print(f"[Supervisor] 重启 core_mosquitto 返回状态: {r.status_code}", flush=True)
-        except Exception as e:
-            print(f"[Supervisor] 重启 core_mosquitto 异常: {e}", flush=True)
+    supervisor_request("POST", "/addons/core_mosquitto/restart")
+    return {"ok": True, "message": "桥接文件已写入，Mosquitto 已接受重启请求；云端接收尚未确认。"}
 
 
 def publish_local_mqtt(topic, payload_dict):
@@ -218,8 +359,16 @@ def publish_local_mqtt(topic, payload_dict):
 
 
 def collect_and_report(reason="periodic"):
+    with report_lock:
+        return _collect_and_report(reason)
+
+
+def _collect_and_report(reason="periodic"):
     global last_reported_switch_state, last_report_time, last_report_status
 
+    if not last_bridge_status["ok"]:
+        last_report_status = "未上报：" + last_bridge_status["message"]
+        return
     state_data = load_state()
     sn = state_data["device_sn"]
     core = state_data.get("core_entities", DEFAULT_CORE_ENTITIES)
@@ -230,29 +379,15 @@ def collect_and_report(reason="periodic"):
         last_report_status = "无法连接 HA API 获取实体状态"
         return
 
-    def get_raw(eid):
-        if not eid:
-            return None
-        item = states_map.get(eid.strip())
-        return item.get("state") if item else None
-
-    sw_raw = get_raw(core.get("switch"))
-    sw_state = parse_switch_state(sw_raw)
-
+    values, warnings = read_values(core, states_map)
+    sw_state = values["switch"]
     payload = {
-        "sn": sn,
-        "reason": reason,
-        "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "switch_state": sw_state,
-        "voltage_v": parse_float(get_raw(core.get("voltage"))),
-        "current_a": parse_float(get_raw(core.get("current"))),
-        "power_w": parse_float(get_raw(core.get("power"))),
-        "today_kwh": parse_float(get_raw(core.get("today_kwh"))),
-        "month_kwh": parse_float(get_raw(core.get("month_kwh"))),
-        "yesterday_kwh": parse_float(get_raw(core.get("yesterday_kwh"))),
-        "total_kwh": parse_float(get_raw(core.get("total_kwh"))),
-        "water_temp_c": parse_float(get_raw(core.get("water_temp"))),
-        "entities": {},
+        "sn": sn, "reason": reason,
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "switch_state": sw_state, "voltage_v": values["voltage"],
+        "current_a": values["current"], "power_w": values["power"],
+        **{key: values[key] for key in ("today_kwh", "month_kwh", "yesterday_kwh", "total_kwh")},
+        "water_temp_c": values["water_temp"], "entities": {}, "warnings": warnings,
     }
 
     for eid in custom_list:
@@ -270,7 +405,9 @@ def collect_and_report(reason="periodic"):
     if ok:
         last_reported_switch_state = sw_state
         last_report_time = now_str
-        last_report_status = f"成功 ({reason})"
+        last_report_status = f"已提交本地 MQTT ({reason})；云端接收未确认"
+        if warnings:
+            last_report_status += f"；{len(warnings)} 项传感器异常"
     else:
         last_report_status = f"失败: {msg}"
 
@@ -330,7 +467,7 @@ HTML_TEMPLATE = """
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>热水器物联网网关 & 二维码生成器 v1.5.0</title>
+<title>热水器物联网网关 & 二维码生成器 v1.5.2</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -375,7 +512,7 @@ HTML_TEMPLATE = """
     gap: 24px;
     align-items: center;
   }
-  @media (max-width: 680px) { .qr-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 680px) { .qr-grid { grid-template-columns: 1fr; } .sn-row input { flex-basis: 100% !important; min-width: 0; } }
   .qr-box {
     text-align: center;
     background: #f8fafc;
@@ -409,7 +546,7 @@ HTML_TEMPLATE = """
   .btn:active { transform: scale(0.98); }
   .btn-primary { background: #2563eb; color: #fff; }
   .btn-secondary { background: #e2e8f0; color: #1e293b; }
-  .btn-success { background: #059669; color: #fff; width: 100%; padding: 13px; font-size: 15px; }
+  .btn-success { white-space: normal; overflow-wrap: anywhere; background: #059669; color: #fff; width: 100%; padding: 13px; font-size: 15px; }
   .entity-grid {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
@@ -472,13 +609,14 @@ HTML_TEMPLATE = """
       <div class="title">📱 出厂设备串码 (SN) 与客户绑定二维码</div>
       <div class="status-pill" id="reportStatusPill">状态: {{ last_report_status }} ({{ last_report_time }})</div>
     </div>
+    <p id="bridgeStatus" class="hint" role="status">桥接状态待检查；本地提交不代表云端已收到。</p>
     <div class="qr-grid">
       <div class="qr-box">
         <img id="qrImg" src="data:image/png;base64,{{ qr_b64 }}" alt="绑定二维码" />
         <div style="margin-top:8px;font-size:12px;color:#64748b;">客户微信/手机扫码直接绑定</div>
       </div>
       <div>
-        <label>当前网关唯一串码 (Remote Client ID / SN)</label>
+        <label>当前网关绑定编号 (Remote Client ID / SN，非硬件序列号)</label>
         <div class="sn-row">
           <input type="text" id="deviceSn" value="{{ state.device_sn }}" style="flex:1;font-weight:700;letter-spacing:0.5px;" />
           <button class="btn btn-secondary" type="button" onclick="regenSn()">🎲 随机换新码</button>
@@ -500,7 +638,8 @@ HTML_TEMPLATE = """
       <div class="title">🔥 热水器核心监控实体专区 (开关 / 电压 / 电流 / 功率 / 四维电量 / 水温)</div>
       <div class="status-pill">实时读取中</div>
     </div>
-    <div class="hint">已内置接管原 HA 自动化上报逻辑（定时上报 + 开关状态变化秒级触发）。点击输入框可从下拉列表选择或自定义输入任意实体 ID：</div>
+    <div class="hint" id="sensorWarnings" role="status"></div>
+    <div class="hint">本工具独立上报，不会自动停用原 HA 自动化；请避免重复上报。（定时上报 + 开关状态变化轮询触发）。点击输入框可从下拉列表选择或自定义输入任意实体 ID：</div>
 
     <datalist id="haEntitiesList">
       {% for eid in all_entity_ids %}
@@ -647,7 +786,9 @@ function regenSn() {
   showToast('已生成新串码，请点击「应用串码」或底部保存按钮生效');
 }
 
+let saving = false;
 async function saveAllConfig() {
+  if (saving) return;
   const customRaw = document.getElementById('customEntities').value || '';
   const customArr = customRaw.split(',').map(s => s.trim()).filter(Boolean);
 
@@ -678,7 +819,10 @@ async function saveAllConfig() {
     return;
   }
 
-  showToast('⏳ 正在保存配置并同步重启 Mosquitto 桥接...');
+  saving = true;
+  const buttons = [...document.querySelectorAll('button')];
+  buttons.forEach(button => button.disabled = true);
+  showToast('⏳ 正在保存并检查桥接...');
   try {
     const resp = await fetch('api/save', {
       method: 'POST',
@@ -686,17 +830,20 @@ async function saveAllConfig() {
       body: JSON.stringify(payload)
     });
     const res = await resp.json();
-    if (res.ok) {
+    if (res.saved) {
       document.getElementById('qrImg').src = 'data:image/png;base64,' + res.qr_b64;
       document.getElementById('bindUrlText').href = res.bind_url;
       document.getElementById('bindUrlText').innerText = res.bind_url;
-      showToast('✅ 保存成功！桥接已同步更新并触发立即上报');
+      showToast((res.ok ? '✅ ' : '⚠️ ') + res.message);
       refreshLiveValues();
     } else {
       showToast('❌ 保存失败: ' + (res.error || '未知错误'));
     }
   } catch (e) {
     showToast('❌ 请求异常: ' + e.message);
+  } finally {
+    saving = false;
+    buttons.forEach(button => button.disabled = false);
   }
 }
 
@@ -705,6 +852,8 @@ async function refreshLiveValues() {
     const resp = await fetch('api/live');
     const data = await resp.json();
     if (!data.ok) return;
+    document.getElementById('sensorWarnings').innerText = (data.warnings || []).join('；');
+    document.getElementById('bridgeStatus').innerText = data.bridge?.message || '桥接状态待检查';
     const v = data.values || {};
     document.getElementById('val_switch').innerText = v.switch ?? '--';
     document.getElementById('val_voltage').innerText = (v.voltage !== null && v.voltage !== undefined ? v.voltage : '--') + ' V';
@@ -751,26 +900,14 @@ def api_live():
     core = state_data.get("core_entities", DEFAULT_CORE_ENTITIES)
     states_map = fetch_all_ha_states()
 
-    def get_raw(eid):
-        if not eid:
-            return None
-        item = states_map.get(eid.strip())
-        return item.get("state") if item else None
-
-    values = {
-        "switch": parse_switch_state(get_raw(core.get("switch"))),
-        "voltage": parse_float(get_raw(core.get("voltage"))),
-        "current": parse_float(get_raw(core.get("current"))),
-        "power": parse_float(get_raw(core.get("power"))),
-        "today_kwh": parse_float(get_raw(core.get("today_kwh"))),
-        "month_kwh": parse_float(get_raw(core.get("month_kwh"))),
-        "yesterday_kwh": parse_float(get_raw(core.get("yesterday_kwh"))),
-        "total_kwh": parse_float(get_raw(core.get("total_kwh"))),
-        "water_temp": parse_float(get_raw(core.get("water_temp"))),
-    }
+    values, warnings = read_values(core, states_map)
     return jsonify({
         "ok": True,
         "values": values,
+        "warnings": warnings,
+        "bridge": last_bridge_status,
+        "ha_available": bool(states_map),
+        "cloud_delivery": "unconfirmed",
         "last_report_time": last_report_time,
         "last_report_status": last_report_status,
     })
@@ -778,41 +915,41 @@ def api_live():
 
 @app.route("/api/save", methods=["POST"])
 def api_save():
-    data = request.get_json(force=True, silent=True) or {}
-    state_data = load_state()
-
-    new_sn = data.get("device_sn", "").strip()
-    if not new_sn:
-        return jsonify({"ok": False, "error": "设备串码不能为空"}), 400
-
-    state_data["device_sn"] = new_sn
-    state_data["cloud_domain"] = data.get("cloud_domain", state_data["cloud_domain"]).strip().rstrip("/")
-    state_data["report_interval_sec"] = max(3, int(data.get("report_interval_sec", 10)))
-    state_data["mqtt_broker_host"] = data.get("mqtt_broker_host", state_data["mqtt_broker_host"]).strip()
-    state_data["mqtt_broker_port"] = int(data.get("mqtt_broker_port", 1883))
-    state_data["mqtt_username"] = data.get("mqtt_username", state_data["mqtt_username"]).strip()
-    state_data["mqtt_password"] = data.get("mqtt_password", "").strip()
-
-    if isinstance(data.get("core_entities"), dict):
-        merged_core = dict(DEFAULT_CORE_ENTITIES)
-        merged_core.update(data["core_entities"])
-        state_data["core_entities"] = merged_core
-
-    if isinstance(data.get("custom_entities"), list):
-        state_data["custom_entities"] = [str(x).strip() for x in data["custom_entities"] if str(x).strip()]
-
-    save_state(state_data)
-    apply_bridge_and_restart_mosquitto(state_data)
-    threading.Thread(target=collect_and_report, args=("config_saved",), daemon=True).start()
-
-    bind_url = f"{state_data['cloud_domain']}/?sn={state_data['device_sn']}"
-    qr_b64 = make_qr_base64(bind_url)
-    return jsonify({"ok": True, "bind_url": bind_url, "qr_b64": qr_b64})
+    global last_bridge_status
+    with config_lock, report_lock:
+        try:
+            data = request.get_json(silent=True)
+            state_data = validate_config(data, load_state())
+            check_bridge_prerequisites()
+        except (ValueError, TypeError) as exc:
+            return jsonify({"ok": False, "saved": False, "error": str(exc)}), 400
+        try:
+            save_state(state_data)
+        except OSError:
+            return jsonify({"ok": False, "saved": False, "error": "配置文件写入失败，未应用配置"}), 500
+        try:
+            last_bridge_status = apply_bridge_and_restart_mosquitto(state_data, force_restart=True)
+        except (ValueError, OSError) as exc:
+            last_bridge_status = {"ok": False, "message": "配置已保存，但桥接未应用：" + str(exc)}
+        bind_url = f"{state_data['cloud_domain']}/?sn={state_data['device_sn']}"
+        if last_bridge_status["ok"]:
+            threading.Thread(target=collect_and_report, args=("config_saved",), daemon=True).start()
+        return jsonify({
+            "ok": last_bridge_status["ok"], "saved": True,
+            "message": last_bridge_status["message"], "error": None if last_bridge_status["ok"] else last_bridge_status["message"],
+            "bridge": last_bridge_status, "cloud_delivery": "unconfirmed",
+            "bind_url": bind_url, "qr_b64": make_qr_base64(bind_url),
+        })
 
 
 if __name__ == "__main__":
     init_state = load_state()
-    apply_bridge_and_restart_mosquitto(init_state)
+    try:
+        init_state = validate_config({}, init_state)
+        last_bridge_status = apply_bridge_and_restart_mosquitto(init_state)
+    except (ValueError, OSError) as exc:
+        last_bridge_status = {"ok": False, "message": str(exc)}
+        print("[Bridge] " + str(exc), flush=True)
     t = threading.Thread(target=telemetry_worker, daemon=True)
     t.start()
     app.run(host="0.0.0.0", port=8099, debug=False)
