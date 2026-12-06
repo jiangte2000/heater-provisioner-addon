@@ -1,7 +1,7 @@
 name: "二维码生成器"
-version: "1.3.0"
+version: "1.4.0"
 slug: "heater_provisioner"
-description: "可视化设备串码管理、MQTT云端参数配置与多实体勾选上报网关"
+description: "出厂串码管理、MQTT网关配置与热水器全量遥测实时上报引擎"
 arch:
   - aarch64
   - amd64
@@ -25,7 +25,14 @@ options:
   mqtt_pass: "Heater@2026_IoT#88"
   cloud_register_url: "https://120426.top/api/factory/register"
   report_interval: 10
-  auto_discover_heater: true
+  switch_entity: "switch.hotwater1"
+  voltage_entity: "sensor.hotwater1_voltage"
+  current_entity: "sensor.hotwater1_current"
+  power_entity: "sensor.hotwater1_power"
+  today_kwh_entity: "sensor.hotwater1_energy_today"
+  month_kwh_entity: "sensor.hotwater1_energy_month"
+  yesterday_kwh_entity: "sensor.hotwater1_energy_yesterday"
+  total_kwh_entity: "sensor.hotwater1_total_energy"
   extra_entities: []
 schema:
   mqtt_host: str
@@ -33,6 +40,13 @@ schema:
   mqtt_pass: password
   cloud_register_url: str
   report_interval: int(5,300)
-  auto_discover_heater: bool
+  switch_entity: str
+  voltage_entity: str
+  current_entity: str
+  power_entity: str
+  today_kwh_entity: str
+  month_kwh_entity: str
+  yesterday_kwh_entity: str
+  total_kwh_entity: str
   extra_entities:
     - str
