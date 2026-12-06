@@ -1,5 +1,5 @@
 name: "二维码生成器"
-version: "1.4.0"
+version: "1.4.1"
 slug: "heater_provisioner"
 description: "出厂串码管理、MQTT网关配置与热水器全量遥测实时上报引擎"
 arch:
