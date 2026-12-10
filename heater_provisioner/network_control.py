@@ -108,7 +108,7 @@ class NetworkController:
             raise AdGuardError('AdGuard 已有原生暂停时段，请先在原界面取消该暂停计划再启用平台时段控制')
         existing = set(settings.get('ids', []))
         owned = set(state['rules'])
-        desired = (existing - owned) | set(state['baseline']) | {key for key, rule in state['rules'].items() if active(rule, now)}
+        desired = (existing - owned) | {key for key, rule in state['rules'].items() if active(rule, now)}
         if desired != existing:
             self.write(cfg, 'blocked_services/update', {**settings, 'ids': sorted(desired)}, 'PUT')
             if set(self.blocked_settings(cfg).get('ids', [])) != desired:
@@ -155,6 +155,9 @@ class NetworkController:
             state = self.load()
             old = next((v for v in state['journal'] if v['id'] == command_id), None)
             if old:
+                if old.get('status') == 'processing':
+                    old.update(status='failed', message='上次操作未确认，请读取实际状态后重试')
+                    self.persist(state)
                 self.refresh(True)
                 self.cached['command'] = old
                 return True
