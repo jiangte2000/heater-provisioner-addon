@@ -87,6 +87,7 @@ class AdGuardConnector:
             stats = self.get(session, cfg, "stats")
             catalog = self.get(session, cfg, "blocked_services/all")
             blocked = self.get(session, cfg, "blocked_services/get")
+            filtering = self.get(session, cfg, "filtering/status")
             safety = {key: self.get(session, cfg, path).get("enabled") for key, path in
                       (("adult", "parental/status"), ("malware", "safebrowsing/status"),
                        ("search", "safesearch/status"))}
@@ -96,10 +97,11 @@ class AdGuardConnector:
         def count(key):
             value = stats.get(key)
             return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+        series = {key: [v if type(v) in (int, float) and math.isfinite(v) and v >= 0 else None for v in stats.get(key, [])][-90:] for key in ("dns_queries", "blocked_filtering") if isinstance(stats.get(key), list)}
         return {"connected": True, "mode": "read_only", "version": str(status.get("version", ""))[:40],
-                "protection_enabled": status.get("protection_enabled") is True, "safety": safety,
-                "stats": {key: count(key) for key in ("num_dns_queries", "num_blocked_filtering",
-                          "num_replaced_safebrowsing", "num_replaced_parental")},
+                "protection_enabled": status.get("protection_enabled") is True, "filtering_enabled": filtering.get("enabled") is True, "safety": safety,
+                "stats": {**series, **{key: count(key) for key in ("num_dns_queries", "num_blocked_filtering",
+                          "num_replaced_safebrowsing", "num_replaced_parental")}},
                 "services": [{"id": str(v.get("id", ""))[:100], "name": str(v.get("name", ""))[:120],
                               "group_id": str(v.get("group_id", ""))[:100]}
                              for v in catalog.get("blocked_services", []) if isinstance(v, dict)][:500],

@@ -17,6 +17,7 @@ import qrcode
 from flask import Flask, request, jsonify, render_template_string
 
 from adguard_connector import AdGuardConnector, AdGuardError
+from network_control import NetworkController
 
 app = Flask(__name__)
 adguard = AdGuardConnector()
@@ -343,6 +344,19 @@ def apply_bridge_and_restart_mosquitto(state_data, force_restart=False):
     return {"ok": True, "message": "桥接文件已写入，Mosquitto 已接受重启请求；云端接收尚未确认。"}
 
 
+def network_timezone():
+    response = requests.get(f"{HA_API_URL}/config", headers=ha_headers(), timeout=6)
+    if response.status_code != 200:
+        raise ValueError("无法读取HA家庭时区")
+    zone = response.json().get("time_zone")
+    if not zone:
+        raise ValueError("HA未提供家庭时区")
+    return zone
+
+
+network_control = NetworkController(adguard, atomic_write, network_timezone)
+
+
 def publish_local_mqtt(topic, payload_dict):
     if not SUPERVISOR_TOKEN:
         return False, "缺少 SUPERVISOR_TOKEN"
@@ -401,6 +415,9 @@ def process_cloud_command(payload, retained=False):
     if retained:return
     if not isinstance(payload,dict):return
     state_data=load_state()
+    if network_control.command(payload, state_data["device_sn"], retained):
+        collect_and_report(reason="network_ack")
+        return
     if payload.get("sn")!=state_data["device_sn"] or payload.get("action")!="set_control":return
     command_id=payload.get("command_id","")
     if not re.fullmatch(r"[a-f0-9-]{36}",command_id):return
@@ -501,6 +518,9 @@ def _collect_and_report(reason="periodic"):
         return
 
     values, warnings = read_values(core, states_map)
+    network_state = network_control.public_state()
+    if not control_listener_ready:
+        network_state.update(available=False, reason="本地控制订阅尚未就绪")
     sw_state = values["switch"]
     payload = {
         "sn": sn, "reason": reason,
@@ -510,6 +530,7 @@ def _collect_and_report(reason="periodic"):
         **{key: values[key] for key in ("today_kwh", "month_kwh", "yesterday_kwh", "total_kwh")},
         "water_temp_c": values["water_temp"], "entities": {}, "warnings": warnings,
         "cloud_control": cloud_control_state(states_map,state_data),
+        "network_control": network_state,
     }
 
     for eid in custom_list:
@@ -846,7 +867,7 @@ HTML_TEMPLATE = """
 
   <div class="card">
     <div class="title">家庭网络防护 · AdGuard Home 连接</div>
-    <p>先读取真实状态和网站目录。此步骤不改变防护或屏蔽规则。</p>
+    <p>先读取真实状态和网站目录。保存连接本身不改变规则。连接成功后，云端可下发安全开关和网站时段设置。</p>
     <div class="form-grid">
       <div><label for="adguardUrl">管理地址</label><input id="adguardUrl" type="url" placeholder="http://192.168.1.100:3000" value="{{ adguard_config.url }}" /></div>
       <div><label for="adguardUsername">AdGuard 管理账号</label><input id="adguardUsername" autocomplete="username" value="{{ adguard_config.username }}" /></div>
@@ -919,7 +940,7 @@ async function connectAdguard(save) {
     const data=await response.json();
     if(!response.ok||!data.ok)throw Error(data.error||'连接未成功');
     const queries=data.status.stats.num_dns_queries;
-    result.textContent=(save?'连接已验证并保存':'连接测试成功')+' · '+data.status.version+' · '+data.status.services.length+' 个网站服务 · 统计周期内 DNS 查询 '+(queries??'—')+' 次。当前为只读验证，尚未接通云端控制。';
+    result.textContent=(save?'连接已验证并保存':'连接测试成功')+' · '+data.status.version+' · '+data.status.services.length+' 个网站服务 · 统计周期内 DNS 查询 '+(queries??'—')+' 次。连接已就绪；云端将在下一次上报后读取真实状态。';
     if(save){document.getElementById('adguardPassword').value='';document.getElementById('adguardPassword').placeholder='已保存；留空保留';}
   } catch(e){result.textContent=e.message;} finally {buttons.forEach(b=>b.disabled=false);}
 }
@@ -1122,6 +1143,7 @@ if __name__ == "__main__":
     except (ValueError, OSError) as exc:
         last_bridge_status = {"ok": False, "message": str(exc)}
         print("[Bridge] " + str(exc), flush=True)
+    threading.Thread(target=network_control.worker, daemon=True).start()
     threading.Thread(target=cloud_command_worker,daemon=True).start()
     t = threading.Thread(target=telemetry_worker, daemon=True)
     t.start()
