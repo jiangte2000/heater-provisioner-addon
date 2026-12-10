@@ -1,6 +1,6 @@
 name: "二维码生成器"
 description: "一键生成出厂设备串码、高清晰度绑定二维码，自动对接 Mosquitto 桥接并采集热水器全量状态（含开关、电压、电流、功率、四维电量、当前水温及自定义实体）上报 AWS 云端。"
-version: "1.5.4"
+version: "1.6.0"
 slug: "heater_provisioner"
 init: false
 arch:

@@ -16,7 +16,10 @@ import requests
 import qrcode
 from flask import Flask, request, jsonify, render_template_string
 
+from adguard_connector import AdGuardConnector, AdGuardError
+
 app = Flask(__name__)
+adguard = AdGuardConnector()
 
 OPTIONS_FILE = "/data/options.json"
 STATE_FILE = "/data/heater_provisioner_state.json"
@@ -841,6 +844,19 @@ HTML_TEMPLATE = """
     </div>
   </div>
 
+  <div class="card">
+    <div class="title">家庭网络防护 · AdGuard Home 连接</div>
+    <p>先读取真实状态和网站目录。此步骤不改变防护或屏蔽规则。</p>
+    <div class="form-grid">
+      <div><label for="adguardUrl">管理地址</label><input id="adguardUrl" type="url" placeholder="http://192.168.1.100:3000" value="{{ adguard_config.url }}" /></div>
+      <div><label for="adguardUsername">AdGuard 管理账号</label><input id="adguardUsername" autocomplete="username" value="{{ adguard_config.username }}" /></div>
+      <div><label for="adguardPassword">AdGuard 管理密码</label><input id="adguardPassword" type="password" autocomplete="off" placeholder="{{ '已保存；留空保留' if adguard_config.password_saved else '请输入密码' }}" /></div>
+    </div>
+    <p>密码仅存于此小主机，不会上报云端。更换地址或账号时需重新输入密码。</p>
+    <button type="button" class="btn" onclick="connectAdguard(false)">测试连接</button>
+    <button type="button" class="btn btn-success" onclick="connectAdguard(true)">验证并保存连接</button>
+    <p id="adguardResult" role="status"></p>
+  </div>
   <!-- 3. 附加自定义实体与云端 MQTT 桥接配置 -->
   <div class="card">
     <div class="header-row">
@@ -892,6 +908,20 @@ function showToast(msg) {
   el.innerText = msg;
   el.style.display = 'block';
   setTimeout(() => { el.style.display = 'none'; }, 3500);
+}
+
+async function connectAdguard(save) {
+  const buttons=[...document.querySelectorAll('button')];
+  buttons.forEach(b=>b.disabled=true);
+  const result=document.getElementById('adguardResult');result.textContent='正在验证连接…';
+  try {
+    const response=await fetch('api/adguard/'+(save?'save':'test'),{method:'POST',headers:{'Content-Type':'application/json','X-WattWorth-Local':'1'},body:JSON.stringify({url:document.getElementById('adguardUrl').value.trim(),username:document.getElementById('adguardUsername').value.trim(),password:document.getElementById('adguardPassword').value})});
+    const data=await response.json();
+    if(!response.ok||!data.ok)throw Error(data.error||'连接未成功');
+    const queries=data.status.stats.num_dns_queries;
+    result.textContent=(save?'连接已验证并保存':'连接测试成功')+' · '+data.status.version+' · '+data.status.services.length+' 个网站服务 · 统计周期内 DNS 查询 '+(queries??'—')+' 次。当前为只读验证，尚未接通云端控制。';
+    if(save){document.getElementById('adguardPassword').value='';document.getElementById('adguardPassword').placeholder='已保存；留空保留';}
+  } catch(e){result.textContent=e.message;} finally {buttons.forEach(b=>b.disabled=false);}
 }
 
 function regenSn() {
@@ -1005,6 +1035,7 @@ def index():
     return render_template_string(
         HTML_TEMPLATE,
         state=state_data,
+        adguard_config=adguard.public_config(),
         bind_url=bind_url,
         qr_b64=qr_b64,
         all_entity_ids=all_entity_ids,
@@ -1059,6 +1090,28 @@ def api_save():
             "bridge": last_bridge_status, "cloud_delivery": "unconfirmed",
             "bind_url": bind_url, "qr_b64": make_qr_base64(bind_url),
         })
+
+
+def adguard_action(save):
+    if request.headers.get("X-WattWorth-Local") != "1" or not request.is_json:
+        return jsonify({"ok": False, "error": "请从二维码生成器页面提交连接设置"}), 403
+    try:
+        result = (adguard.save_verified if save else adguard.test)(request.get_json(silent=True))
+        return jsonify({"ok": True, "status": result})
+    except AdGuardError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except (OSError, TypeError, KeyError, AttributeError):
+        return jsonify({"ok": False, "error": "连接验证或本地保存失败，原配置未主动修改"}), 502
+
+
+@app.route("/api/adguard/test", methods=["POST"])
+def api_adguard_test():
+    return adguard_action(False)
+
+
+@app.route("/api/adguard/save", methods=["POST"])
+def api_adguard_save():
+    return adguard_action(True)
 
 
 if __name__ == "__main__":
