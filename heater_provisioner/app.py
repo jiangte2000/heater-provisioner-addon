@@ -386,7 +386,7 @@ def cloud_control_state(states, state_data):
     configured=state_data.get("core_entities",{}).get("switch","")
     matches=bool(configured and attributes.get("switch_entity")==configured)
     supported=bool(control_listener_ready and attributes.get("protocol")==1 and attributes.get("available") and matches)
-    reason="" if supported else "请更新二维码生成器及HA模式控制模块" if not attributes else "模式控制连接尚未就绪" if not control_listener_ready else "控制实体与HA热水器设置不一致" if not matches else "HA模式控制暂不可用"
+    reason=str(attributes.get("reason") or "")[:180] if supported else "请更新二维码生成器及HA模式控制模块" if not attributes else "模式控制连接尚未就绪" if not control_listener_ready else "控制实体与HA热水器设置不一致" if not matches else "HA模式控制暂不可用"
     return {"protocol":1,"available":supported,"mode":attributes.get("mode"),
             "revision":attributes.get("revision"),"managed":attributes.get("managed",False),
             "program":attributes.get("program"),"time_zone":attributes.get("time_zone"),
