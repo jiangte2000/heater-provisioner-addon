@@ -79,9 +79,21 @@ class NetworkController:
                 result = json.load(stream)
             if not isinstance(result.get('rules'), dict) or type(result.get('revision')) is not int:
                 raise ValueError('网络规则文件损坏')
+            result.setdefault('baseline', [])
+            result.setdefault('journal', [])
+            if not isinstance(result['journal'], list) or not isinstance(result['baseline'], list):
+                raise ValueError('网络规则文件损坏')
+            result.setdefault('applied_revision', result['revision'])
+            if result.get('schema_version') != 2:
+                result['schema_version'] = 2
+                if result['journal'] and result['journal'][-1].get('status') == 'processing':
+                    # Old releases did not store the request: never guess a safety action.
+                    result['journal'][-1].update(status='failed', message='旧版操作未确认，请核对当前设置后重试')
+                    result['revision'] += 1
+                    result['migration_pending'] = True
             return result
         except FileNotFoundError:
-            return {'revision': 0, 'rules': {}, 'baseline': [], 'journal': []}
+            return {'schema_version': 2, 'revision': 0, 'applied_revision': 0, 'rules': {}, 'baseline': [], 'journal': []}
 
     def persist(self, state):
         self.atomic_write(self.path, json.dumps(state, ensure_ascii=False, allow_nan=False))
@@ -115,27 +127,70 @@ class NetworkController:
                 raise AdGuardError('AdGuard 网站屏蔽回读不一致')
         return sorted(desired)
 
+    def accepted(self, state):
+        return next((v for v in state['journal'] if v.get('status') == 'accepted'), None)
+
+    def metadata(self, state):
+        pending = self.accepted(state)
+        return {'operation_protocol': 2, 'revision': state['revision'],
+                'applied_revision': state['applied_revision'], 'sync_pending': bool(pending),
+                'pending_service_id': (pending.get('request', {}).get('rule') or {}).get('id') if pending else None,
+                'sync_state': 'waiting' if pending else 'confirmed',
+                'rules': copy.deepcopy(state['rules']), 'baseline': state['baseline'],
+                'command': copy.deepcopy(state['journal'][-1]) if state['journal'] else None}
+
     def refresh(self, force=False):
         with self.lock:
             if not force and time.monotonic() < self.next_read:
                 return
             self.next_read = time.monotonic() + 60
+            state = None
             try:
-                cfg = self.connector.load()
-                cfg = self.connector.validate({}, cfg)
                 state = self.load()
+                pending = self.accepted(state)
+                cfg = self.connector.validate({}, self.connector.load())
                 zone = self.timezone_loader()
                 now = datetime.now(ZoneInfo(zone))
+                if state.get('migration_pending'):
+                    self.persist(state)
                 if state['rules']:
                     self.apply_rules(cfg, state, now)
+                if pending and 'security' in pending['request']:
+                    target = pending['request']['security']
+                    # Only apply unfinished safety toggles; a partial failure resumes safely.
+                    actual = self.connector.snapshot(cfg)
+                    for key, path in (('adult', 'parental'), ('malware', 'safebrowsing'), ('search', 'safesearch')):
+                        if actual['safety'].get(key) is not target:
+                            self.write(cfg, path + ('/enable' if target else '/disable'))
                 data = self.connector.snapshot(cfg)
-                data.update(protocol=1, available=True, mode="managed", revision=state['revision'], rules=state['rules'],
-                            baseline=state['baseline'], time_zone=zone,
-                            observed_at=datetime.now(timezone.utc).isoformat(),
-                            command=state['journal'][-1] if state['journal'] else None)
+                if pending:
+                    if 'security' in pending['request']:
+                        if any(data['safety'].get(k) is not pending['request']['security'] for k in ('adult', 'malware', 'search')):
+                            raise AdGuardError('安全开关部分设置未确认，正在自动重试')
+                    else:
+                        # Readback must match all currently managed services, including scheduled off periods.
+                        wanted = {key for key, rule in state['rules'].items() if active(rule, now)}
+                        actual = set(data['blocked_service_ids']) & set(state['rules'])
+                        if actual != wanted:
+                            raise AdGuardError('网站屏蔽回读不一致，正在自动重试')
+                    applied = copy.deepcopy(state)
+                    entry = self.accepted(applied)
+                    entry.update(status='applied', message='AdGuard已确认设置')
+                    applied['applied_revision'] = applied['revision']
+                    # If this fails, keep the durable accepted task and confirm on the next read.
+                    self.persist(applied)
+                    state = applied
+                elif state.get('migration_pending'):
+                    state.pop('migration_pending')
+                    state['applied_revision'] = state['revision']
+                    self.persist(state)
+                data.update(protocol=1, available=True, mode='managed', time_zone=zone,
+                            observed_at=datetime.now(timezone.utc).isoformat(), **self.metadata(state))
                 self.cached = data
             except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
                 self.cached = {**self.cached, 'available': False, 'reason': str(exc)[:180]}
+                if state is not None:
+                    self.cached.update(self.metadata(state))
 
     def public_state(self):
         with self.lock:
@@ -153,17 +208,17 @@ class NetworkController:
             return False
         with self.lock:
             state = self.load()
-            old = next((v for v in state['journal'] if v['id'] == command_id), None)
-            if old:
-                if old.get('status') == 'processing':
-                    old.update(status='failed', message='上次操作未确认，请读取实际状态后重试')
-                    self.persist(state)
+            previous = next((v for v in state['journal'] if v.get('id') == command_id), None)
+            if previous:
                 self.refresh(True)
-                self.cached['command'] = old
+                current = next((v for v in self.load()['journal'] if v.get('id') == command_id), previous)
+                self.cached['command'] = copy.deepcopy(current)
                 return True
-            entry = {'id': command_id, 'status': 'processing', 'message': '正在应用网络设置'}
             try:
                 self.refresh(True)
+                state = self.load()
+                if self.accepted(state):
+                    raise ValueError('已有设置保存并等待执行，请等待恢复')
                 if not self.cached.get('available'):
                     raise ValueError(self.cached.get('reason', 'AdGuard 尚未连接'))
                 if time.time() > expires:
@@ -172,7 +227,7 @@ class NetworkController:
                     raise ValueError('网络规则已变化，请重新读取')
                 if ('rule' in payload) == ('security' in payload):
                     raise ValueError('每次只修改网站规则或安全开关其中一项')
-                cfg = self.connector.load()
+                request = {}
                 if 'rule' in payload:
                     rule = validate_rule(payload['rule'])
                     if rule['id'] not in {v['id'] for v in self.cached['services']}:
@@ -181,31 +236,28 @@ class NetworkController:
                         raise ValueError('该服务由 AdGuard 原有规则屏蔽，请先在原界面取消后再交由平台管理')
                     if len(state['rules']) >= 300 and rule['id'] not in state['rules']:
                         raise ValueError('最多管理300项规则')
+                    cfg = self.connector.load()
+                    if native_pause_present(self.blocked_settings(cfg).get('schedule')):
+                        raise ValueError('AdGuard 已有原生暂停时段，请先在原界面取消该暂停计划')
                     state['baseline'] = sorted(set(state['baseline']) | (set(self.cached['blocked_service_ids']) - set(state['rules'])))
                     state['rules'][rule['id']] = rule
+                    request['rule'] = rule
                 elif type(payload['security']) is not bool:
                     raise ValueError('安全开关格式不正确')
-                state['journal'] = (state['journal'] + [entry])[-64:]
-                self.persist(state)  # Journal before side effects; retry cannot blindly replay a crash.
-                if 'rule' in payload:
-                    self.apply_rules(cfg, state, datetime.now(ZoneInfo(self.cached['time_zone'])))
                 else:
-                    target = payload['security']
-                    for path in ('parental', 'safebrowsing', 'safesearch'):
-                        self.write(cfg, path + ('/enable' if target else '/disable'))
-                    result = self.connector.snapshot(cfg)
-                    if any(v is not target for v in result['safety'].values()):
-                        raise ValueError('安全开关部分设置未确认，请查看真实状态后重试')
+                    request['security'] = payload['security']
+                if time.time() > expires:
+                    raise ValueError('指令已过期，未保存设置')
                 state['revision'] += 1
-                entry.update(status='applied', message='AdGuard 已确认设置')
+                entry = {'id': command_id, 'status': 'accepted', 'revision': state['revision'],
+                         'request': request, 'message': '设置已保存，等待AdGuard执行；恢复后自动重试'}
+                state['journal'] = (state['journal'] + [entry])[-64:]
+                # Atomic acceptance and version increment precede every side effect.
+                self.persist(state)
             except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
-                # Failed rule writes stay persisted for reconciliation; failure is never reported as applied.
-                entry.update(status='failed', message=str(exc)[:180])
-                if not any(v['id'] == command_id for v in state['journal']):
-                    state['journal'] = (state['journal'] + [entry])[-64:]
-            self.persist(state)
+                self.cached['command'] = {'id': command_id, 'status': 'failed', 'message': str(exc)[:180]}
+                return True
             self.refresh(True)
-            self.cached['command'] = entry
         return True
 
     def worker(self):
