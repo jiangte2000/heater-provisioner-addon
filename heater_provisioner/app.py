@@ -769,16 +769,24 @@ HTML_TEMPLATE = """
       <div>
         <label>当前网关绑定编号 (Remote Client ID / SN，非硬件序列号)</label>
         <div class="sn-row">
-          <input type="text" id="deviceSn" value="{{ state.device_sn }}" style="flex:1;font-weight:700;letter-spacing:0.5px;" />
+          <input type="text" id="deviceSn" value="{{ state.device_sn }}" {% if identity_locked %}readonly aria-readonly="true"{% endif %} style="flex:1;font-weight:700;letter-spacing:0.5px;" />
+          {% if not identity_locked %}
           <button class="btn btn-secondary" type="button" onclick="regenSn()">🎲 随机换新码</button>
           <button class="btn btn-primary" type="button" onclick="saveAllConfig()">应用串码</button>
+          {% else %}
+          <span role="status" style="padding:10px 14px;color:#047857;background:#ecfdf5;border-radius:10px;white-space:nowrap;">已激活 · 串码已锁定</span>
+          {% endif %}
         </div>
         <div class="hint" style="margin-bottom:8px;">
           {% if not bind_url %}<span>安全绑定二维码暂不可用，请检查云端连接或联系管理员配置设备凭据。</span>{% endif %}
           绑定链接：<a id="bindUrlText" href="{{ bind_url }}" target="_blank" style="color:#2563eb;word-break:break-all;">{{ bind_url }}</a>
         </div>
         <div class="hint" style="margin-bottom:0;">
+          {% if identity_locked %}
+          设备串码已固定，刷新和重启不会改变。下方传感器等设置仍可正常保存。
+          {% else %}
           修改串码或下方 MQTT 参数并保存后，将自动同步写入 <code>/share/mosquitto/thingsboard_bridge.conf</code> 并重启本地 Mosquitto 桥接服务。
+          {% endif %}
         </div>
       </div>
     </div>
@@ -955,6 +963,7 @@ async function connectAdguard(save) {
 }
 
 function regenSn() {
+  if (document.getElementById('deviceSn').readOnly) {showToast('设备已激活，串码已锁定'); return;}
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
   let p1 = '', p2 = '';
   for (let i = 0; i < 4; i++) {
@@ -1065,6 +1074,7 @@ def index():
     return render_template_string(
         HTML_TEMPLATE,
         state=state_data,
+        identity_locked=(os.path.isfile(device_security.PRIVATE_FILE) or os.path.isfile(device_security.IMPORT_FILE)),
         adguard_config=adguard.public_config(),
         bind_url=bind_url,
         qr_b64=qr_b64,
