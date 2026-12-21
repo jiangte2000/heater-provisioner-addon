@@ -98,10 +98,13 @@ class AdGuardConnector:
             value = stats.get(key)
             return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
         series = {key: [v if type(v) in (int, float) and math.isfinite(v) and v >= 0 else None for v in stats.get(key, [])][-90:] for key in ("dns_queries", "blocked_filtering") if isinstance(stats.get(key), list)}
+        units = stats.get("time_units")
+        bins = stats.get("dns_queries")
+        period_hours = len(bins) * (24 if units == "days" else 1) if units in ("hours", "days") and isinstance(bins, list) else None
         return {"connected": True, "mode": "read_only", "version": str(status.get("version", ""))[:40],
                 "protection_enabled": status.get("protection_enabled") is True, "filtering_enabled": filtering.get("enabled") is True, "safety": safety,
-                "stats": {**series, **{key: count(key) for key in ("num_dns_queries", "num_blocked_filtering",
-                          "num_replaced_safebrowsing", "num_replaced_parental")}},
+                "stats": {**series, "period_hours": period_hours, **{key: count(key) for key in ("num_dns_queries", "num_blocked_filtering",
+                          "num_replaced_safebrowsing", "num_replaced_parental", "num_replaced_safesearch", "avg_processing_time")}},
                 "services": [{"id": str(v.get("id", ""))[:100], "name": str(v.get("name", ""))[:120],
                               "group_id": str(v.get("group_id", ""))[:100]}
                              for v in catalog.get("blocked_services", []) if isinstance(v, dict)][:500],
