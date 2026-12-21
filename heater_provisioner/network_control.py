@@ -11,10 +11,11 @@ from zoneinfo import ZoneInfo
 
 import requests
 from adguard_connector import AdGuardConnector, AdGuardError
+from network_clients import ScopedClients, validate_device, validate_targets
 
 
 def validate_rule(rule):
-    if not isinstance(rule, dict) or set(rule) - {'id', 'enabled', 'mode', 'days', 'periods'}:
+    if not isinstance(rule, dict) or set(rule) - {'id', 'enabled', 'mode', 'days', 'periods', 'scope', 'targets'}:
         raise ValueError('网站规则格式不正确')
     if not re.fullmatch(r'[a-z0-9_-]{1,100}', rule.get('id', '')) or type(rule.get('enabled')) is not bool:
         raise ValueError('网站ID或屏蔽状态不正确')
@@ -32,7 +33,7 @@ def validate_rule(rule):
             period['start'] == period['end']):
             raise ValueError('开始和结束时间必须有效且不相同')
     return {'id': rule['id'], 'enabled': rule['enabled'], 'mode': rule['mode'],
-            'days': sorted(set(days)), 'periods': copy.deepcopy(periods)}
+            'days': sorted(set(days)), 'periods': copy.deepcopy(periods), **validate_targets(rule)}
 
 
 def active(rule, now):
@@ -72,6 +73,9 @@ class NetworkController:
         self.lock = threading.RLock()
         self.cached = {'protocol': 1, 'available': False, 'reason': '正在连接 AdGuard Home'}
         self.next_read = 0
+        self.scoped = ScopedClients(self)
+
+    native_client_pause = staticmethod(native_pause_present)
 
     def load(self):
         try:
@@ -120,11 +124,14 @@ class NetworkController:
             raise AdGuardError('AdGuard 已有原生暂停时段，请先在原界面取消该暂停计划再启用平台时段控制')
         existing = set(settings.get('ids', []))
         owned = set(state['rules'])
-        desired = (existing - owned) | {key for key, rule in state['rules'].items() if active(rule, now)}
+        desired = (existing - owned) | {key for key, rule in state['rules'].items() if rule.get('scope','all') == 'all' and active(rule, now)}
+        # Protect selected clients during all -> specific and specific -> all transitions.
+        self.scoped.apply(cfg, state, now, desired | existing, active, allow_inherit=desired == existing)
         if desired != existing:
             self.write(cfg, 'blocked_services/update', {**settings, 'ids': sorted(desired)}, 'PUT')
             if set(self.blocked_settings(cfg).get('ids', [])) != desired:
                 raise AdGuardError('AdGuard 网站屏蔽回读不一致')
+            self.scoped.apply(cfg, state, now, desired, active)
         return sorted(desired)
 
     def accepted(self, state):
@@ -132,7 +139,7 @@ class NetworkController:
 
     def metadata(self, state):
         pending = self.accepted(state)
-        return {'operation_protocol': 2, 'revision': state['revision'],
+        return {'operation_protocol': 2, 'targeting_protocol': 1, 'devices': copy.deepcopy(state.get('devices', {})), 'revision': state['revision'],
                 'applied_revision': state['applied_revision'], 'sync_pending': bool(pending),
                 'pending_service_id': (pending.get('request', {}).get('rule') or {}).get('id') if pending else None,
                 'sync_state': 'waiting' if pending else 'confirmed',
@@ -153,7 +160,7 @@ class NetworkController:
                 now = datetime.now(ZoneInfo(zone))
                 if state.get('migration_pending'):
                     self.persist(state)
-                if state['rules']:
+                if state['rules'] or state.get('managed_clients'):
                     self.apply_rules(cfg, state, now)
                 if pending and 'security' in pending['request']:
                     target = pending['request']['security']
@@ -169,7 +176,7 @@ class NetworkController:
                             raise AdGuardError('安全开关部分设置未确认，正在自动重试')
                     else:
                         # Readback must match all currently managed services, including scheduled off periods.
-                        wanted = {key for key, rule in state['rules'].items() if active(rule, now)}
+                        wanted = {key for key, rule in state['rules'].items() if rule.get('scope','all') == 'all' and active(rule, now)}
                         actual = set(data['blocked_service_ids']) & set(state['rules'])
                         if actual != wanted:
                             raise AdGuardError('网站屏蔽回读不一致，正在自动重试')
@@ -225,8 +232,8 @@ class NetworkController:
                     raise ValueError('指令已过期，请重新提交')
                 if type(payload.get('revision')) is not int or payload['revision'] != state['revision']:
                     raise ValueError('网络规则已变化，请重新读取')
-                if ('rule' in payload) == ('security' in payload):
-                    raise ValueError('每次只修改网站规则或安全开关其中一项')
+                if sum(k in payload for k in ('rule', 'security', 'device')) != 1:
+                    raise ValueError('每次只修改一个网站、设备或安全开关')
                 request = {}
                 if 'rule' in payload:
                     rule = validate_rule(payload['rule'])
@@ -240,8 +247,23 @@ class NetworkController:
                     if native_pause_present(self.blocked_settings(cfg).get('schedule')):
                         raise ValueError('AdGuard 已有原生暂停时段，请先在原界面取消该暂停计划')
                     state['baseline'] = sorted(set(state['baseline']) | (set(self.cached['blocked_service_ids']) - set(state['rules'])))
-                    state['rules'][rule['id']] = rule
+                    candidate = copy.deepcopy(state)
+                    candidate['rules'][rule['id']] = rule
+                    self.scoped.preflight(cfg, candidate)
+                    state = candidate
                     request['rule'] = rule
+                elif 'device' in payload:
+                    device = validate_device(payload['device'])
+                    devices = state.setdefault('devices', {})
+                    if any(d['ip'] == device['ip'] and key != device['id'] for key, d in devices.items()):
+                        raise ValueError('这个 IP 已在设备列表中')
+                    if device['id'] not in devices and len(devices) >= 100:
+                        raise ValueError('最多管理100台设备')
+                    candidate = copy.deepcopy(state)
+                    candidate['devices'][device['id']] = device
+                    self.scoped.preflight(self.connector.load(), candidate)
+                    state = candidate
+                    request['device'] = device
                 elif type(payload['security']) is not bool:
                     raise ValueError('安全开关格式不正确')
                 else:
