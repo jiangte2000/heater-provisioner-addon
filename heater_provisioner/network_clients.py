@@ -43,7 +43,10 @@ class ScopedClients:
         with requests.Session() as session:
             session.trust_env=False
             result=self.c.connector.get(session,cfg,'clients')
-        values=result.get('clients')
+        if not isinstance(result,dict) or 'clients' not in result:
+            raise AdGuardError('AdGuard 客户端列表格式不兼容')
+        # AdGuard serializes an empty persistent-client slice as JSON null.
+        values=[] if result['clients'] is None else result['clients']
         if not isinstance(values,list) or not all(isinstance(v,dict) and isinstance(v.get('ids'),list) for v in values):
             raise AdGuardError('AdGuard 客户端列表格式不兼容')
         return values
