@@ -22,6 +22,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(m.requests, "request", Mock(side_effect=AssertionError("Unexpected network")))
     monkeypatch.setattr(m.requests, "get", Mock(side_effect=AssertionError("Unexpected network")))
     monkeypatch.setattr(m.requests, "post", Mock(side_effect=AssertionError("Unexpected network")))
+    monkeypatch.setattr(m.requests, "Session", Mock(side_effect=AssertionError("Unexpected network")))
     monkeypatch.setattr(m.threading, "Thread", Mock())
 
 
@@ -38,7 +39,7 @@ def supervisor(monkeypatch, restart_status=200, active=True, result="ok"):
 @pytest.mark.parametrize("key,value,unit,expected", [
     ("today_kwh", "1500", "Wh", 1.5), ("total_kwh", "2", "MWh", 2000),
     ("power", ".8", "kW", 800), ("power", "800", "W", 800),
-    ("current", "1250", "mA", 1.25), ("voltage", "230000", "mV", 230),
+    ("current", "1250", "mA", 1.25),
     ("water_temp", "104", "°F", 40), ("water_temp", "313.15", "K", 40),
     ("water_temp", "40", "°C", 40), ("power", "0", "W", 0),
 ])
@@ -63,7 +64,7 @@ def test_missing_entity():
     values, warnings = m.read_values(m.DEFAULT_CORE_ENTITIES, {})
     assert values["today_kwh"] is None
     assert values["switch"] == "unknown"
-    assert len(warnings) == 9
+    assert len(warnings) == 7
 
 
 def test_sn_survives_and_blank_password_stays_blank():
@@ -144,7 +145,7 @@ def test_mqtt_submit_is_not_cloud_success(monkeypatch):
     state = m.load_state()
     state["core_entities"] = core
     m.save_state(state)
-    monkeypatch.setattr(m, "fetch_all_ha_states", lambda: {"switch.fixture": {"state": "on"}, "sensor.fixture": {"state": "2", "attributes": {"unit_of_measurement": "kW"}}})
+    monkeypatch.setattr(m, "fetch_ha_states", lambda ids: {"switch.fixture": {"state": "on"}, "sensor.fixture": {"state": "2", "attributes": {"unit_of_measurement": "kW"}}})
     publish = Mock(return_value=(True, "OK"))
     monkeypatch.setattr(m, "publish_local_mqtt", publish)
     m.collect_and_report()
@@ -159,7 +160,64 @@ def test_mqtt_submit_is_not_cloud_success(monkeypatch):
 def test_invalid_json_and_ha_outage(monkeypatch):
     response = m.app.test_client().post("/api/save", data="{broken", content_type="application/json")
     assert response.status_code == 400
-    monkeypatch.setattr(m, "fetch_all_ha_states", lambda: {})
+    monkeypatch.setattr(m, "fetch_ha_states", lambda ids: {})
     live = m.app.test_client().get("/api/live").json
     assert live["ha_available"] is False
     assert live["warnings"]
+
+@pytest.mark.parametrize("reason", ["periodic", "switch_change"])
+def test_exclude_retired_readings(monkeypatch, reason):
+    state = m.load_state()
+    core = state["core_entities"]
+    core.update(voltage="sensor.old_v", yesterday_kwh="sensor.old_y")
+    excluded = m.retired_ids(core)
+    state["custom_entities"] = [*excluded, "sensor.extra"]
+    m.save_state(state)
+    seen = []
+    def get(url, **kwargs):
+        eid = url.split("/")[-1]
+        seen.append(eid)
+        response = Mock(status_code=200)
+        response.json.return_value = {"entity_id": eid, "state": "12", "attributes": {"unit_of_measurement": "kWh"}}
+        return response
+    session = Mock()
+    session.get.side_effect = get
+    from unittest.mock import MagicMock
+    factory = MagicMock()
+    factory.return_value.__enter__.return_value = session
+    monkeypatch.setattr(m.requests, "Session", factory)
+    publish = Mock(return_value=(True, "OK"))
+    monkeypatch.setattr(m, "publish_local_mqtt", publish)
+    m.collect_and_report(reason)
+    payload = publish.call_args.args[1]
+    assert set(seen) == set(m.measurement_ids(core)) | {m.CONTROL_SENSOR, "sensor.extra"}
+    assert not excluded.intersection(seen)
+    assert set(payload["entities"]) == {"sensor.extra"}
+    assert {"voltage", "voltage_v", "yesterday_kwh"}.isdisjoint(payload)
+    assert all(payload[k] == 12 for k in ("today_kwh", "month_kwh", "total_kwh"))
+    seen.clear()
+    live = m.app.test_client().get("/api/live").get_json()
+    assert set(live["values"]) == set(m.ACTIVE_KEYS)
+    assert set(seen) == set(m.measurement_ids(core))
+    assert not excluded.intersection(seen)
+    assert m.load_state()["core_entities"] == core
+
+
+def test_dropdown_only_requests_names(monkeypatch):
+    response = Mock(status_code=200)
+    response.json.return_value = ["switch.b", "sensor.a"]
+    monkeypatch.setattr(m.requests, "post", Mock(return_value=response))
+    assert m.fetch_entity_ids() == ["sensor.a", "switch.b"]
+    assert m.requests.post.call_args.args[0].endswith("/template")
+
+
+def test_network_only_reports_when_heater_entities_absent(monkeypatch):
+    publish = Mock(return_value=(True, "OK"))
+    monkeypatch.setattr(m, "publish_local_mqtt", publish)
+    monkeypatch.setattr(m, "fetch_ha_states", lambda ids: {})
+    m.collect_and_report()
+    assert "network_control" in publish.call_args.args[1]
+    assert publish.call_args.args[1]["switch_state"] == "unknown"
+    monkeypatch.setattr(m, "fetch_ha_states", lambda ids: None)
+    m.collect_and_report()
+    assert publish.call_count == 1
