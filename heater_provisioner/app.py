@@ -698,6 +698,9 @@ HTML_TEMPLATE = """
   .btn-primary { background: #2563eb; color: #fff; }
   .btn-secondary { background: #e2e8f0; color: #1e293b; }
   .btn-success { white-space: normal; overflow-wrap: anywhere; background: #059669; color: #fff; width: 100%; padding: 13px; font-size: 15px; }
+  .entity-advanced { margin-top: 14px; border-top: 1px solid #e2e8f0; }
+  .entity-advanced > summary { padding: 14px 0 4px; color: #1e40af; font-size: 14px; font-weight: 600; cursor: pointer; }
+  .entity-advanced[open] > summary { margin-bottom: 10px; }
   .entity-grid {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
@@ -795,7 +798,7 @@ HTML_TEMPLATE = """
   <!-- 2. 热水器核心监控实体专区（9 项核心传感器 + 水温） -->
   <div class="card">
     <div class="header-row">
-      <div class="title">🔥 热水器核心监控实体专区 (开关 / 电压 / 电流 / 功率 / 四维电量 / 水温)</div>
+      <div class="title">🔥 热水器核心实体配置</div>
       <div class="status-pill">实时读取中</div>
     </div>
     <div class="hint" id="sensorWarnings" role="status"></div>
@@ -818,10 +821,10 @@ HTML_TEMPLATE = """
 
       <div class="entity-item">
         <div class="entity-item-head">
-          <span>当前电压 (Voltage)</span>
-          <span class="live-badge" id="val_voltage">-- V</span>
+          <span>当前功率 (Power)</span>
+          <span class="live-badge" id="val_power">-- W</span>
         </div>
-        <input type="text" id="ent_voltage" list="haEntitiesList" value="{{ state.core_entities.voltage }}" placeholder="例如: sensor.hotwater1_voltage" />
+        <input type="text" id="ent_power" list="haEntitiesList" value="{{ state.core_entities.power }}" placeholder="例如: sensor.hotwater1_power" />
       </div>
 
       <div class="entity-item">
@@ -834,42 +837,10 @@ HTML_TEMPLATE = """
 
       <div class="entity-item">
         <div class="entity-item-head">
-          <span>当前功率 (Power)</span>
-          <span class="live-badge" id="val_power">-- W</span>
-        </div>
-        <input type="text" id="ent_power" list="haEntitiesList" value="{{ state.core_entities.power }}" placeholder="例如: sensor.hotwater1_power" />
-      </div>
-
-      <div class="entity-item">
-        <div class="entity-item-head">
           <span>今日用电量 (Today)</span>
           <span class="live-badge" id="val_today_kwh">-- kWh</span>
         </div>
         <input type="text" id="ent_today_kwh" list="haEntitiesList" value="{{ state.core_entities.today_kwh }}" placeholder="例如: sensor.hotwater1_energy_today" />
-      </div>
-
-      <div class="entity-item">
-        <div class="entity-item-head">
-          <span>本月用电量 (Month)</span>
-          <span class="live-badge" id="val_month_kwh">-- kWh</span>
-        </div>
-        <input type="text" id="ent_month_kwh" list="haEntitiesList" value="{{ state.core_entities.month_kwh }}" placeholder="例如: sensor.hotwater1_energy_month" />
-      </div>
-
-      <div class="entity-item">
-        <div class="entity-item-head">
-          <span>昨日用电量 (Yesterday)</span>
-          <span class="live-badge" id="val_yesterday_kwh">-- kWh</span>
-        </div>
-        <input type="text" id="ent_yesterday_kwh" list="haEntitiesList" value="{{ state.core_entities.yesterday_kwh }}" placeholder="例如: sensor.hotwater1_energy_yesterday" />
-      </div>
-
-      <div class="entity-item">
-        <div class="entity-item-head">
-          <span>历史总用电量 (Total)</span>
-          <span class="live-badge" id="val_total_kwh">-- kWh</span>
-        </div>
-        <input type="text" id="ent_total_kwh" list="haEntitiesList" value="{{ state.core_entities.total_kwh }}" placeholder="例如: sensor.hotwater1_total_energy" />
       </div>
 
       <div class="entity-item" style="grid-column: 1 / -1;">
@@ -880,6 +851,42 @@ HTML_TEMPLATE = """
         <input type="text" id="ent_water_temp" list="haEntitiesList" value="{{ state.core_entities.water_temp }}" placeholder="请填入温度传感器实体 ID，例如: sensor.hotwater1_temperature" />
       </div>
     </div>
+    <details class="entity-advanced">
+      <summary>高级配置（4 项）</summary>
+      <div class="entity-grid">
+        <div class="entity-item">
+          <div class="entity-item-head">
+            <span>本月用电量 (Month)</span>
+            <span class="live-badge" id="val_month_kwh">-- kWh</span>
+          </div>
+          <input type="text" id="ent_month_kwh" list="haEntitiesList" value="{{ state.core_entities.month_kwh }}" placeholder="例如: sensor.hotwater1_energy_month" />
+        </div>
+
+        <div class="entity-item">
+          <div class="entity-item-head">
+            <span>历史总用电量 (Total)</span>
+            <span class="live-badge" id="val_total_kwh">-- kWh</span>
+          </div>
+          <input type="text" id="ent_total_kwh" list="haEntitiesList" value="{{ state.core_entities.total_kwh }}" placeholder="例如: sensor.hotwater1_total_energy" />
+        </div>
+
+        <div class="entity-item">
+          <div class="entity-item-head">
+            <span>当前电压 (Voltage)</span>
+            <span class="live-badge" id="val_voltage">-- V</span>
+          </div>
+          <input type="text" id="ent_voltage" list="haEntitiesList" value="{{ state.core_entities.voltage }}" placeholder="例如: sensor.hotwater1_voltage" />
+        </div>
+
+        <div class="entity-item">
+          <div class="entity-item-head">
+            <span>昨日用电量 (Yesterday)</span>
+            <span class="live-badge" id="val_yesterday_kwh">-- kWh</span>
+          </div>
+          <input type="text" id="ent_yesterday_kwh" list="haEntitiesList" value="{{ state.core_entities.yesterday_kwh }}" placeholder="例如: sensor.hotwater1_energy_yesterday" />
+        </div>
+      </div>
+    </details>
   </div>
 
   <div class="card">
