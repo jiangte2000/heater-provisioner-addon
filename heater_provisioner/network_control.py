@@ -282,6 +282,88 @@ class NetworkController:
             self.refresh(True)
         return True
 
+    def local_diagnostics(self):
+        # HA Ingress, on demand only. Do not attach this result to public_state or MQTT.
+        snap = self.public_state()
+        cfg = self.connector.validate({}, self.connector.load())
+        zone = ZoneInfo(snap['time_zone'])
+        now = datetime.now(zone)
+        rules = {k:r for k,r in snap['rules'].items() if r['enabled']}
+        names = {s['id']:s['name'] for s in snap['services']}
+        settings = self.blocked_settings(cfg)
+        if not isinstance(settings.get('ids'), list):
+            raise ValueError('unknown global list')
+        global_ids = set(settings['ids'])
+        paused = native_pause_present(settings.get('schedule'))
+        clients = []
+        if any(r.get('scope') == 'devices' for r in rules.values()):
+            try:
+                clients = self.scoped.clients(cfg)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass
+        protection = None
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                enabled = self.connector.get(session, cfg, 'status').get('protection_enabled')
+                filtering = self.connector.get(session, cfg, 'filtering/status').get('enabled')
+                if type(enabled) is bool and type(filtering) is bool:
+                    protection = enabled and filtering
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+        hits = {}
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                data = self.connector.get(session, cfg, 'querylog?limit=150&reason=FilteredBlockedService')
+            if not isinstance(data.get('data'), list):
+                raise ValueError()
+            for v in data['data'][:150]:
+                if not isinstance(v, dict) or v.get('reason') != 'FilteredBlockedService':
+                    continue
+                try:
+                    when = datetime.fromisoformat(v['time'].replace('Z','+00:00'))
+                    if when.tzinfo is None or not 0 <= now.timestamp()-when.timestamp() <= 900:
+                        continue
+                    for ip in (v.get('client'), '*'):
+                        service = v['service_name']
+                        if service not in names:
+                            matches = [k for k,name in names.items() if name == service]
+                            if len(matches) != 1:
+                                continue
+                            service = matches[0]
+                        key = (service,ip)
+                        hits[key] = max(when,hits.get(key,when))
+                except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
+                    continue
+            log_ok = True
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            log_ok = False
+        rows = []
+        for key in sorted(set(rules) | global_ids):
+            rule = rules.get(key)
+            planned = active(rule,now) if rule else None
+            for tid in (rule or {}).get('targets') or [None]:
+                target = snap.get('devices',{}).get(tid)
+                ip = target['ip'] if tid else '*'
+                actual = None if paused else key in global_ids
+                if tid:
+                    matches = [c for c in clients if c['ids']==[ip]]
+                    actual = None
+                    if len(matches)==1 and not native_pause_present(matches[0].get('blocked_services_schedule')):
+                        c = matches[0]
+                        if c.get('use_global_blocked_services') is True and not paused:
+                            actual = key in global_ids
+                        elif c.get('use_global_blocked_services') is False and isinstance(c.get('blocked_services'),list):
+                            actual = key in c['blocked_services']
+                hit = hits.get((key,ip))
+                rows.append(dict(service=names.get(key,key), target=target['name']+' · '+ip if tid else '全局',
+                                 planned=planned, actual=actual, unexpected_global=bool(tid and key in global_ids),
+                                 hit=hit.astimezone(zone).strftime('%H:%M:%S') if hit else None))
+        if self.public_state().get('revision') != snap.get('revision'):
+            raise ValueError('changed')
+        return dict(rows=rows, protection=protection, log_ok=log_ok, checked=now.strftime('%Y-%m-%d %H:%M:%S %Z'))
+
     def worker(self):
         while True:
             self.refresh()

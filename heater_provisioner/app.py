@@ -894,6 +894,11 @@ HTML_TEMPLATE = """
     <button type="button" class="btn" onclick="connectAdguard(false)">测试连接</button>
     <button type="button" class="btn btn-success" onclick="connectAdguard(true)">验证并保存连接</button>
     <p id="adguardResult" role="status"></p>
+    <details><summary>网站屏蔽诊断</summary>
+      <p>先用目标设备访问网站，再检查。仅在本页核对最近 150 条服务拦截记录中 15 分钟内的命中。指定设备按 IP 精确匹配，路由器转发可能无法归属。DNS 命中不保证整个 App 无法访问。</p>
+      <button type="button" class="btn" onclick="checkNetwork(this)">检查执行与拦截</button>
+      <div role="status" id="networkCheck" style="white-space:pre-line;line-height:1.8;overflow-wrap:anywhere"></div>
+    </details>
   </div>
   <!-- 3. 附加自定义实体与云端 MQTT 桥接配置 -->
   <div class="card">
@@ -948,6 +953,25 @@ function showToast(msg) {
   setTimeout(() => { el.style.display = 'none'; }, 3500);
 }
 
+async function checkNetwork(button) {
+  const box=document.getElementById('networkCheck');
+  button.disabled=true;
+  box.textContent='正在核对 AdGuard…';
+  try {
+    const res=await fetch('api/adguard/diagnostics',{method:'POST',headers:{'Content-Type':'application/json','X-WattWorth-Local':'1'},body:'{}'});
+    if (!res.ok) throw Error();
+    const data=await res.json();
+    const rows=data.rows.map(r=>{
+      const plan=r.planned===null?'AdGuard 原有规则':r.planned?'计划屏蔽':'时段外';
+      const actual=r.actual===null?'回读未确认':r.actual?'列表已包含':'列表未包含';
+      const alert=r.unexpected_global?' · 同时存在全局屏蔽':r.actual!==null&&r.planned!==null&&r.actual!==r.planned?' · 与计划不一致':'';
+      return r.service+' · '+r.target+'\\n'+plan+' · '+actual+alert+' · '+(!data.log_ok?'日志不可用':r.hit?'最近拦截 '+r.hit:'样本中未见匹配');
+    });
+    const protection=data.protection===null?'防护状态未确认':data.protection?'总防护与过滤已开启':'总防护或过滤已关闭，规则可能不生效';
+    box.textContent=data.checked+' · '+protection+'\\n'+(rows.join('\\n\\n')||'暂无启用的服务规则');
+  } catch { box.textContent='暂时无法核对，请检查本机连接并重试。'; }
+  finally { button.disabled=false; }
+}
 async function connectAdguard(save) {
   const buttons=[...document.querySelectorAll('button')];
   buttons.forEach(b=>b.disabled=true);
@@ -1164,6 +1188,17 @@ def adguard_action(save):
         return jsonify({"ok": False, "error": str(exc)}), 400
     except (OSError, TypeError, KeyError, AttributeError):
         return jsonify({"ok": False, "error": "连接验证或本地保存失败，原配置未主动修改"}), 502
+
+
+@app.route("/api/adguard/diagnostics", methods=["POST"])
+def local_network_diagnostics():
+    if (request.remote_addr != "172.30.32.2" or request.headers.get("X-WattWorth-Local") != "1"
+            or not request.is_json or request.get_json(silent=True) != {}):
+        return jsonify(ok=False), 403
+    try:
+        return jsonify(network_control.local_diagnostics()), 200, {"Cache-Control": "no-store"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return jsonify(ok=False), 503
 
 
 @app.route("/api/adguard/test", methods=["POST"])
