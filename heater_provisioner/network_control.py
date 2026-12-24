@@ -75,39 +75,59 @@ def catalog_version(network):
     return hashlib.sha256(encoded.encode("ascii")).hexdigest()
 
 
-class CatalogSender:
-    """Only suppress catalog data after a committed receipt for this connection."""
-    def __init__(self):
+def snapshot_version(section, field):
+    value = section.get(field)
+    if not isinstance(value, dict):
+        return None
+    encoded = json.dumps([field, value], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+
+class SnapshotSender:
+    """Only omit unchanged fields after a committed receipt for this connection."""
+    def __init__(self, field):
+        self.field = field
+        self.version_key = field + "_version"
+        self.offer_key = field + "_offer"
         self.lock = threading.Lock()
         self.key = self.offer = self.until = None
 
     def prepare(self, sn, snapshot, reconnect=False):
-        version = catalog_version(snapshot)
+        version = (catalog_version(snapshot) if self.field == "catalog" else snapshot_version(snapshot, self.field))
         with self.lock:
             if reconnect or self.key != (sn, version):
                 self.key = (sn, version)
                 self.until = self.offer = None
             if not version:
                 return snapshot
-            result = dict(snapshot, catalog_version=version)
+            result = dict(snapshot)
+            result[self.version_key] = version
             if self.until and time.monotonic() < self.until:
-                del result["services"], result["groups"]
+                if self.field == "catalog":
+                    del result["services"], result["groups"]
+                else:
+                    del result[self.field]
             else:
                 self.until = None
                 self.offer = self.offer or os.urandom(16).hex()
-                result["catalog_offer"] = self.offer
+                result[self.offer_key] = self.offer
             return result
 
     def receive(self, sn, message):
         with self.lock:
-            if message.get("sn") != sn or self.key != (sn, message.get("catalog_version")):
+            if message.get("sn") != sn or self.key != (sn, message.get(self.version_key)):
                 return
-            if message.get("action") == "catalog_missing":
+            if message.get("action") == self.field + "_missing":
                 self.until = self.offer = None
-            elif (message.get("action") == "catalog_saved" and self.offer
-                  and message.get("catalog_offer") == self.offer):
+            elif (message.get("action") == self.field + "_saved" and self.offer
+                  and message.get(self.offer_key) == self.offer):
                 self.offer = None
                 self.until = time.monotonic() + 3600
+
+
+class CatalogSender(SnapshotSender):
+    def __init__(self):
+        super().__init__("catalog")
 
 
 class NetworkController:

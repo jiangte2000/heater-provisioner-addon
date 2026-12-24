@@ -18,7 +18,7 @@ import qrcode
 from flask import Flask, request, jsonify, render_template_string
 
 from adguard_connector import AdGuardConnector, AdGuardError
-from network_control import NetworkController, CatalogSender
+from network_control import NetworkController, CatalogSender, SnapshotSender
 
 app = Flask(__name__)
 adguard = AdGuardConnector()
@@ -400,6 +400,8 @@ def network_timezone():
 
 network_control = NetworkController(adguard, atomic_write, network_timezone)
 catalog_sender = CatalogSender()
+program_sender = SnapshotSender("program")
+rules_sender = SnapshotSender("rules")
 
 
 def publish_local_mqtt(topic, payload_dict):
@@ -460,9 +462,10 @@ def process_cloud_command(payload, retained=False):
     if retained:return
     if not isinstance(payload,dict):return
     state_data=load_state()
-    if payload.get("action") in ("catalog_saved", "catalog_missing"):
-        catalog_sender.receive(state_data["device_sn"], payload)
-        return
+    for sender in (catalog_sender, program_sender, rules_sender):
+        if payload.get("action") in (sender.field + "_saved", sender.field + "_missing"):
+            sender.receive(state_data["device_sn"], payload)
+            return
     if network_control.command(payload, state_data["device_sn"], retained):
         collect_and_report(reason="network_ack")
         return
@@ -568,8 +571,14 @@ def _collect_and_report(reason="periodic"):
         return
 
     values, warnings = read_values(core, states_map)
-    network_state = catalog_sender.prepare(
-        sn, network_control.public_state(), reconnect=reason in ("control_ready", "config_saved"))
+    # Without the command subscription a cache-miss request cannot reach us.
+    # Send complete state until the same connection can accept receipts again.
+    reconnect = not control_listener_ready or reason in ("control_ready", "config_saved")
+    network_state = catalog_sender.prepare(sn, network_control.public_state(), reconnect)
+    # Include the full affected setting on direct command responses, even if unchanged.
+    network_state = rules_sender.prepare(sn, network_state, reconnect or reason == "network_ack")
+    heater_state = program_sender.prepare(sn, cloud_control_state(states_map, state_data),
+                                          reconnect or reason == "control_ack")
     if not control_listener_ready:
         network_state.update(available=False, reason="本地控制订阅尚未就绪")
     sw_state = values["switch"]
@@ -580,7 +589,7 @@ def _collect_and_report(reason="periodic"):
         "current_a": values["current"], "power_w": values["power"],
         **{key: values[key] for key in ("today_kwh", "month_kwh", "total_kwh")},
         "water_temp_c": values["water_temp"], "entities": {}, "warnings": warnings,
-        "cloud_control": cloud_control_state(states_map,state_data),
+        "cloud_control": heater_state,
         "network_control": network_state,
     }
 
