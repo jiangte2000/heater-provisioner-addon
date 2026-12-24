@@ -145,17 +145,54 @@ def ha_headers():
     }
 
 
-def fetch_all_ha_states():
+# Keep the original entity mapping for upgrades and rollback.
+RETIRED_KEYS = ("voltage", "yesterday_kwh")
+ACTIVE_KEYS = tuple(k for k in DEFAULT_CORE_ENTITIES if k not in RETIRED_KEYS)
+
+
+def retired_ids(core):
+    return {mapping.get(k, "") for mapping in (core, DEFAULT_CORE_ENTITIES) for k in RETIRED_KEYS}
+
+
+def fetch_entity_ids():
+    """Only request names for the dropdown, never the full HA state dump."""
+    if SUPERVISOR_TOKEN:
+        try:
+            response = requests.post(
+                f"{HA_API_URL}/template", headers=ha_headers(), timeout=5,
+                json={"template": "{{ states | map(attribute='entity_id') | list | to_json }}"})
+            if response.status_code == 200:
+                return sorted(response.json())
+        except (requests.RequestException, ValueError, TypeError):
+            print("[HA API] 获取实体名称列表失败", flush=True)
+    return []
+
+
+def fetch_ha_states(entity_ids):
     if not SUPERVISOR_TOKEN:
-        return {}
+        return None
+    # An empty result is valid for network-only hosts. None means HA is unreachable.
+    result = {}
     try:
-        resp = requests.get(f"{HA_API_URL}/states", headers=ha_headers(), timeout=5)
-        if resp.status_code == 200:
-            items = resp.json()
-            return {item["entity_id"]: item for item in items}
-    except Exception as e:
-        print(f"[HA API] 获取实体列表失败: {e}", flush=True)
-    return {}
+        with requests.Session() as session:
+            for eid in dict.fromkeys(entity_ids):
+                if not re.fullmatch(r"[a-z0-9_]+\.[a-z0-9_]+", eid or ""):
+                    continue
+                response = session.get(f"{HA_API_URL}/states/{eid}", headers=ha_headers(), timeout=5)
+                if response.status_code == 404:
+                    continue
+                response.raise_for_status()
+                item = response.json()
+                if item.get("entity_id") == eid:
+                    result[eid] = item
+    except (requests.RequestException, ValueError):
+        print("[HA API] 获取实体状态失败", flush=True)
+        return None
+    return result
+
+
+def measurement_ids(core):
+    return [core.get(k, "") for k in ACTIVE_KEYS]
 
 
 def parse_float(val):
@@ -250,7 +287,6 @@ def validate_config(data, current):
 
 
 UNIT_FACTORS = {
-    "voltage": {"V": 1, "mV": .001},
     "current": {"A": 1, "mA": .001},
     "power": {"W": 1, "kW": 1000},
     "energy": {"kWh": 1, "Wh": .001, "MWh": 1000},
@@ -259,7 +295,7 @@ UNIT_FACTORS = {
 
 def read_values(core, states):
     values, warnings = {}, []
-    for key in DEFAULT_CORE_ENTITIES:
+    for key in ACTIVE_KEYS:
         eid = core.get(key, "")
         item = states.get(eid)
         if not eid:
@@ -444,7 +480,7 @@ def process_cloud_command(payload, retained=False):
             else:
                 mode=payload.get('mode');program=payload.get('program');revision=payload.get('revision')
                 if mode not in (None,'smart','always_on') or type(revision) is not int or (mode is None and program is None):raise ValueError("模式指令格式不正确")
-                states=fetch_all_ha_states()
+                states=fetch_ha_states([CONTROL_SENSOR]) or {}
                 info=cloud_control_state(states,state_data)
                 if not info['available']:raise ValueError(info['reason'])
                 entry={'id':command_id,'status':'processing','message':'主机正在保存设置'}
@@ -518,10 +554,12 @@ def _collect_and_report(reason="periodic"):
     state_data = load_state()
     sn = state_data["device_sn"]
     core = state_data.get("core_entities", DEFAULT_CORE_ENTITIES)
-    custom_list = state_data.get("custom_entities", [])
+    excluded = retired_ids(core)
+    custom_list = [eid.strip() for eid in state_data.get("custom_entities", [])
+                   if eid.strip() not in excluded]
 
-    states_map = fetch_all_ha_states()
-    if not states_map:
+    states_map = fetch_ha_states([CONTROL_SENSOR, *measurement_ids(core), *custom_list])
+    if states_map is None:
         last_report_status = "无法连接 HA API 获取实体状态"
         return
 
@@ -533,9 +571,9 @@ def _collect_and_report(reason="periodic"):
     payload = {
         "sn": sn, "reason": reason,
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "switch_state": sw_state, "voltage_v": values["voltage"],
+        "switch_state": sw_state,
         "current_a": values["current"], "power_w": values["power"],
-        **{key: values[key] for key in ("today_kwh", "month_kwh", "yesterday_kwh", "total_kwh")},
+        **{key: values[key] for key in ("today_kwh", "month_kwh", "total_kwh")},
         "water_temp_c": values["water_temp"], "entities": {}, "warnings": warnings,
         "cloud_control": cloud_control_state(states_map,state_data),
         "network_control": network_state,
@@ -578,8 +616,8 @@ def telemetry_worker():
             for _ in range(interval):
                 time.sleep(1)
                 if sw_eid:
-                    states_map = fetch_all_ha_states()
-                    if sw_eid in states_map:
+                    states_map = fetch_ha_states([sw_eid])
+                    if states_map and sw_eid in states_map:
                         curr_sw = parse_switch_state(states_map[sw_eid].get("state"))
                         if (
                             last_reported_switch_state is not None
@@ -852,7 +890,7 @@ HTML_TEMPLATE = """
       </div>
     </div>
     <details class="entity-advanced">
-      <summary>高级配置（4 项）</summary>
+      <summary>高级配置（2 项采集，2 项已停采）</summary>
       <div class="entity-grid">
         <div class="entity-item">
           <div class="entity-item-head">
@@ -873,17 +911,17 @@ HTML_TEMPLATE = """
         <div class="entity-item">
           <div class="entity-item-head">
             <span>当前电压 (Voltage)</span>
-            <span class="live-badge" id="val_voltage">-- V</span>
+            <span class="live-badge">已停采</span>
           </div>
-          <input type="text" id="ent_voltage" list="haEntitiesList" value="{{ state.core_entities.voltage }}" placeholder="例如: sensor.hotwater1_voltage" />
+          <input type="text" id="ent_voltage" readonly value="{{ state.core_entities.voltage }}" placeholder="例如: sensor.hotwater1_voltage" />
         </div>
 
         <div class="entity-item">
           <div class="entity-item-head">
             <span>昨日用电量 (Yesterday)</span>
-            <span class="live-badge" id="val_yesterday_kwh">-- kWh</span>
+            <span class="live-badge">已停采</span>
           </div>
-          <input type="text" id="ent_yesterday_kwh" list="haEntitiesList" value="{{ state.core_entities.yesterday_kwh }}" placeholder="例如: sensor.hotwater1_energy_yesterday" />
+          <input type="text" id="ent_yesterday_kwh" readonly value="{{ state.core_entities.yesterday_kwh }}" placeholder="例如: sensor.hotwater1_energy_yesterday" />
         </div>
       </div>
     </details>
@@ -1021,12 +1059,10 @@ async function saveAllConfig() {
     mqtt_password: document.getElementById('mqttPass').value,
     core_entities: {
       switch: document.getElementById('ent_switch').value.trim(),
-      voltage: document.getElementById('ent_voltage').value.trim(),
       current: document.getElementById('ent_current').value.trim(),
       power: document.getElementById('ent_power').value.trim(),
       today_kwh: document.getElementById('ent_today_kwh').value.trim(),
       month_kwh: document.getElementById('ent_month_kwh').value.trim(),
-      yesterday_kwh: document.getElementById('ent_yesterday_kwh').value.trim(),
       total_kwh: document.getElementById('ent_total_kwh').value.trim(),
       water_temp: document.getElementById('ent_water_temp').value.trim()
     },
@@ -1075,12 +1111,10 @@ async function refreshLiveValues() {
     document.getElementById('bridgeStatus').innerText = data.bridge?.message || '桥接状态待检查';
     const v = data.values || {};
     document.getElementById('val_switch').innerText = v.switch ?? '--';
-    document.getElementById('val_voltage').innerText = (v.voltage !== null && v.voltage !== undefined ? v.voltage : '--') + ' V';
     document.getElementById('val_current').innerText = (v.current !== null && v.current !== undefined ? v.current : '--') + ' A';
     document.getElementById('val_power').innerText = (v.power !== null && v.power !== undefined ? v.power : '--') + ' W';
     document.getElementById('val_today_kwh').innerText = (v.today_kwh !== null && v.today_kwh !== undefined ? v.today_kwh : '--') + ' kWh';
     document.getElementById('val_month_kwh').innerText = (v.month_kwh !== null && v.month_kwh !== undefined ? v.month_kwh : '--') + ' kWh';
-    document.getElementById('val_yesterday_kwh').innerText = (v.yesterday_kwh !== null && v.yesterday_kwh !== undefined ? v.yesterday_kwh : '--') + ' kWh';
     document.getElementById('val_total_kwh').innerText = (v.total_kwh !== null && v.total_kwh !== undefined ? v.total_kwh : '--') + ' kWh';
     document.getElementById('val_water_temp').innerText = (v.water_temp !== null && v.water_temp !== undefined ? v.water_temp : '--') + ' °C';
     document.getElementById('reportStatusPill').innerText = `状态: ${data.last_report_status} (${data.last_report_time})`;
@@ -1100,8 +1134,7 @@ def index():
     state_data = load_state()
     bind_url = device_security.binding_url(state_data['device_sn'], atomic_write)
     qr_b64 = make_qr_base64(bind_url) if bind_url else ""
-    states_map = fetch_all_ha_states()
-    all_entity_ids = sorted(states_map.keys())
+    all_entity_ids = fetch_entity_ids()
     return render_template_string(
         HTML_TEMPLATE,
         state=state_data,
@@ -1119,7 +1152,7 @@ def index():
 def api_live():
     state_data = load_state()
     core = state_data.get("core_entities", DEFAULT_CORE_ENTITIES)
-    states_map = fetch_all_ha_states()
+    states_map = fetch_ha_states(measurement_ids(core)) or {}
 
     values, warnings = read_values(core, states_map)
     return jsonify({
