@@ -18,7 +18,7 @@ import qrcode
 from flask import Flask, request, jsonify, render_template_string
 
 from adguard_connector import AdGuardConnector, AdGuardError
-from network_control import NetworkController
+from network_control import NetworkController, CatalogSender
 
 app = Flask(__name__)
 adguard = AdGuardConnector()
@@ -399,6 +399,7 @@ def network_timezone():
 
 
 network_control = NetworkController(adguard, atomic_write, network_timezone)
+catalog_sender = CatalogSender()
 
 
 def publish_local_mqtt(topic, payload_dict):
@@ -459,6 +460,9 @@ def process_cloud_command(payload, retained=False):
     if retained:return
     if not isinstance(payload,dict):return
     state_data=load_state()
+    if payload.get("action") in ("catalog_saved", "catalog_missing"):
+        catalog_sender.receive(state_data["device_sn"], payload)
+        return
     if network_control.command(payload, state_data["device_sn"], retained):
         collect_and_report(reason="network_ack")
         return
@@ -564,7 +568,8 @@ def _collect_and_report(reason="periodic"):
         return
 
     values, warnings = read_values(core, states_map)
-    network_state = network_control.public_state()
+    network_state = catalog_sender.prepare(
+        sn, network_control.public_state(), reconnect=reason in ("control_ready", "config_saved"))
     if not control_listener_ready:
         network_state.update(available=False, reason="本地控制订阅尚未就绪")
     sw_state = values["switch"]

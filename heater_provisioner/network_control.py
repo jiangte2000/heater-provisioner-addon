@@ -66,6 +66,50 @@ def native_pause_present(schedule):
     return False
 
 
+def catalog_version(network):
+    """Catalog v1: canonical JSON, independent of PostgreSQL JSONB key ordering."""
+    services, groups = network.get("services"), network.get("groups")
+    if not isinstance(services, list) or not isinstance(groups, list):
+        return None
+    encoded = json.dumps([services, groups], sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+
+class CatalogSender:
+    """Only suppress catalog data after a committed receipt for this connection."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.key = self.offer = self.until = None
+
+    def prepare(self, sn, snapshot, reconnect=False):
+        version = catalog_version(snapshot)
+        with self.lock:
+            if reconnect or self.key != (sn, version):
+                self.key = (sn, version)
+                self.until = self.offer = None
+            if not version:
+                return snapshot
+            result = dict(snapshot, catalog_version=version)
+            if self.until and time.monotonic() < self.until:
+                del result["services"], result["groups"]
+            else:
+                self.until = None
+                self.offer = self.offer or os.urandom(16).hex()
+                result["catalog_offer"] = self.offer
+            return result
+
+    def receive(self, sn, message):
+        with self.lock:
+            if message.get("sn") != sn or self.key != (sn, message.get("catalog_version")):
+                return
+            if message.get("action") == "catalog_missing":
+                self.until = self.offer = None
+            elif (message.get("action") == "catalog_saved" and self.offer
+                  and message.get("catalog_offer") == self.offer):
+                self.offer = None
+                self.until = time.monotonic() + 3600
+
+
 class NetworkController:
     def __init__(self, connector, atomic_write, timezone_loader, path='/data/wattworth_network_rules.json'):
         self.connector, self.atomic_write, self.timezone_loader = connector, atomic_write, timezone_loader
