@@ -603,7 +603,15 @@ def _collect_and_report(reason="periodic"):
                 "name": item.get("attributes", {}).get("friendly_name", eid),
             }
 
+    cameras = read_cameras(sn)
+    if cameras:
+        rev = cameras.get("rev")
+        payload["camera_rev"] = rev
+        if reconnect or camera_sent.get("rev") != rev or time.monotonic() >= camera_sent.get("next", 0):
+            payload["camera_list"] = cameras["items"]
     ok, msg = publish_local_mqtt("aws/out/telemetry", payload)
+    if ok and "camera_list" in payload:
+        camera_sent.update(rev=rev, next=time.monotonic()+300)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if ok:
         last_reported_switch_state = sw_state
@@ -670,7 +678,7 @@ HTML_TEMPLATE = """
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>热水器物联网网关 & 二维码生成器 v1.5.3</title>
+<title>热水器物联网网关 & 二维码生成器 v1.10.7</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -941,6 +949,74 @@ HTML_TEMPLATE = """
     </details>
   </div>
 
+  <section class="card" id="security-config">
+    <style>
+      #security-config .header-row{flex-wrap:wrap;gap:8px}
+      #security-config .title{margin:0}
+      #cam-count{font-size:13px;color:#047857;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:25px;padding:5px 12px}
+      #cam-list>div{display:grid;grid-template-columns:1.6fr 1fr auto;gap:12px;align-items:end;padding:14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;margin-bottom:10px}
+      #cam-list label{min-width:0;margin:0}
+      #cam-list select,#cam-list input{display:block;margin:7px 0 0;width:100%;height:42px;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:8px;padding:0 9px;background:white;font-size:14px}
+      #cam-list button{color:#b42318;background:transparent;height:42px}
+      #security-config .actions{display:flex;gap:12px;margin-top:14px;flex-wrap:wrap}
+      #security-config .actions .btn-success{flex:1;width:auto}
+      #cam-feedback:empty{display:none}
+      @media(max-width:630px){ #cam-list>div{grid-template-columns:1fr auto}#cam-list label:first-child{grid-column:1/-1}}
+    </style>
+    <div class="header-row"><div class="title">Security · 摄像头配置</div><span id="cam-count"></span></div>
+    <p class="hint">最多选择 6 台 Home Assistant 摄像头，按列表顺序显示在 WattWorth。录像回放沿用已有的 Kinetic 映射。</p>
+    <div id="cam-list"></div>
+    <div class="hint" id="cam-empty"></div>
+    <div class="actions"><button type="button" id="cam-add" class="btn btn-secondary">＋ 添加摄像头</button>
+    <button type="button" id="cam-save" class="btn btn-success">保存摄像头配置</button></div>
+    <p id="cam-feedback" role="status"></p>
+    <script>
+    (()=>{
+      const get=id=>document.getElementById('cam-'+id),list=get('list'),feedback=get('feedback')
+      const available={{ camera_choices|tojson }}
+      let saved={{ camera_config|tojson }}
+      function update(){
+        const selects=[...list.querySelectorAll('select')],ids=selects.map(e=>e.value).filter(Boolean)
+        for(const s of selects)for(const o of s.options)o.disabled=!!o.value&&s.value!==o.value&&ids.includes(o.value)
+        get('count').textContent=saved===null&&!selects.length?'沿用现有配置':'已选 '+ids.length+' 台'
+        get('empty').textContent=selects.length?'':saved===null?'首次保存将替换原有摄像头列表。请添加所有需要保留的摄像头。':'列表为空，保存后 Security 不显示任何摄像头。'
+        get('add').disabled=selects.length>=Math.min(6,available.length)
+        get('save').disabled=selects.length!==ids.length
+        feedback.textContent=available.length?'':'未读取到摄像头实体，请检查 HA 连接后刷新。'
+      }
+      function add(c={}){
+        const row=document.createElement('div')
+        row.innerHTML='<label>摄像头实体<select required></select></label><label>显示名称<input type="text" maxlength="40" placeholder="默认使用实体名称"></label><button type="button" class="btn">移除</button>'
+        const s=row.querySelector('select'),input=row.querySelector('input')
+        s.add(new Option('请选择摄像头',''))
+        for(const id of available)s.add(new Option(id,id))
+        if(c.id&&!available.includes(c.id))s.add(new Option(c.id+'（未找到）',c.id))
+        s.value=c.id||'';input.value=c.name||''
+        s.onchange=update;input.oninput=update
+        row.querySelector('button').onclick=()=>{row.remove();update()}
+        list.append(row);update()
+      }
+      get('add').onclick=()=>add()
+      get('save').onclick=async()=>{
+        const cameras=[...list.children].map(r=>({id:r.querySelector('select').value,name:r.querySelector('input').value.trim()}))
+        if(!cameras.length&&!confirm('清空 WattWorth 摄像头列表？HA 摄像头和录像会保留。'))return
+        const controls=[...get('list').querySelectorAll('select,input,button'),get('add'),get('save')]
+        controls.forEach(b=>b.disabled=true)
+        let message,ok=false
+        try{
+          const r=await fetch('api/cameras',{method:'POST',headers:{'Content-Type':'application/json','X-WattWorth-Local':'1'},body:JSON.stringify({cameras})})
+          const result=await r.json()
+          if(!r.ok||!result.ok)throw Error(result.error||'未保存')
+          saved=cameras;ok=true;message='已保存 '+cameras.length+' 台，将随下一次正常上报同步。'
+        }catch(e){message=e.message}
+        finally{controls.forEach(b=>b.disabled=false);update();feedback.style.color=ok?'#047857':'#b42318';feedback.textContent=message}
+      }
+      ;(saved||[]).forEach(add);update()
+    })()
+    </script>
+  </section>
+
+
   <div class="card">
     <div class="title">家庭网络防护 · AdGuard Home 连接</div>
     <p>先读取真实状态和网站目录。保存连接本身不改变规则。连接成功后，云端可下发安全开关和网站时段设置。</p>
@@ -1032,7 +1108,7 @@ async function checkNetwork(button) {
   finally { button.disabled=false; }
 }
 async function connectAdguard(save) {
-  const buttons=[...document.querySelectorAll('button')];
+  const buttons=[...document.querySelectorAll('button:not(#security-config button)')];
   buttons.forEach(b=>b.disabled=true);
   const result=document.getElementById('adguardResult');result.textContent='正在验证连接…';
   try {
@@ -1089,7 +1165,7 @@ async function saveAllConfig() {
   }
 
   saving = true;
-  const buttons = [...document.querySelectorAll('button')];
+  const buttons = [...document.querySelectorAll('button:not(#security-config button)')];
   buttons.forEach(button => button.disabled = true);
   showToast('⏳ 正在保存并检查桥接...');
   try {
@@ -1143,6 +1219,51 @@ setInterval(refreshLiveValues, 4000);
 """
 
 
+CAMERA_FILE = "/data/security_cameras.json"
+camera_sent = {}
+
+def read_cameras(sn):
+    try:
+        with open(CAMERA_FILE, encoding="utf8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("sn") == sn and isinstance(data.get("items"), list):
+            return data
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        print("无法读取摄像头配置", flush=True)
+    return {}
+
+
+@app.route("/api/cameras", methods=["POST"])
+def save_cameras():
+    if request.remote_addr != "172.30.32.2" or request.headers.get("X-WattWorth-Local") != "1" or not request.is_json:
+        return jsonify(ok=False, error="请从 HA 本地页面操作"), 403
+    body = request.get_json(silent=True)
+    rows = body.get("cameras") if isinstance(body, dict) else None
+    if not isinstance(rows, list) or len(rows) > 6:
+        return jsonify(ok=False, error="最多可配置 6 台摄像头"), 400
+    valid = set(fetch_entity_ids()) if rows else set()
+    cameras = []
+    for row in rows:
+        eid = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(eid, str) or not re.fullmatch(r"camera\.[a-z0-9_]{1,200}", eid) or eid not in valid:
+            return jsonify(ok=False, error="摄像头不存在或 HA 暂时无法读取，请刷新重试"), 400
+        valid.remove(eid)
+        name = row.get("name", "")
+        if not isinstance(name, str) or len(name)>40 or not name.isprintable():
+            return jsonify(ok=False, error="显示名称最多 40 个可打印字符"), 400
+        cameras.append({"id":eid, "name":name.strip()})
+    with config_lock:
+        sn = load_state()["device_sn"]
+        data = {"sn":sn, "items":cameras, "rev":os.urandom(12).hex()}
+        try:
+            atomic_write(CAMERA_FILE, json.dumps(data, ensure_ascii=False))
+        except OSError:
+            return jsonify(ok=False, error="摄像头配置写入失败"), 500
+    return jsonify(ok=True)
+
+
 @app.route("/")
 def index():
     state_data = load_state()
@@ -1157,6 +1278,8 @@ def index():
         bind_url=bind_url,
         qr_b64=qr_b64,
         all_entity_ids=all_entity_ids,
+        camera_choices=[i for i in all_entity_ids if i.startswith("camera.")],
+        camera_config=read_cameras(state_data["device_sn"]).get("items"),
         last_report_time=last_report_time,
         last_report_status=last_report_status,
     )
